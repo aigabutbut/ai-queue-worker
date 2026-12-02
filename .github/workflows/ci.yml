@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NATS_SERVER_VERSION: "2.12.7"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install ruff
+      - run: ruff check src tests
+
+  unit:
+    name: Unit tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e '.[dev]'
+      - run: pytest -q
+
+  e2e:
+    name: E2E (nats-server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e '.[dev]'
+      - name: Install nats-server
+        run: |
+          set -euo pipefail
+          url="https://github.com/nats-io/nats-server/releases/download/v${NATS_SERVER_VERSION}/nats-server-v${NATS_SERVER_VERSION}-linux-amd64.tar.gz"
+          curl -sSfL "$url" | tar xz -C "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/nats-server-v${NATS_SERVER_VERSION}-linux-amd64/nats-server"
+          "$bin" --version
+          echo "NATS_SERVER_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Run E2E tests
+        run: pytest -m e2e -v --basetemp="$RUNNER_TEMP/e2e"
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docker:
+    name: Docker build & smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ai-queue-worker:ci .
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker image ls ai-queue-worker:ci
+          # Paket ter-install dan berjalan sebagai user non-root.
+          test "$(docker run --rm --entrypoint id ai-queue-worker:ci -u)" = "10001"
+          docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_worker, nats, httpx; print(ai_worker.__version__)"
+          # Konfigurasi tidak valid harus keluar dengan kode 2.
+          set +e
+          docker run --rm -e MAX_PROCESSING_ATTEMPTS=9 -e METRICS_PORT=0 ai-queue-worker:ci
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          # NATS tak terjangkau → gagal start (kode 1) dalam NATS_CONNECT_TIMEOUT.
+          set +e
+          timeout 60 docker run --rm -e NATS_URL=nats://127.0.0.1:4999 -e NATS_CONNECT_TIMEOUT=3 \
+            -e METRICS_PORT=0 ai-queue-worker:ci
+          rc=$?
+          set -e
+          test "$rc" -eq 1

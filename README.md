@@ -1,5 +1,7 @@
 # ai-queue-worker
 
+[![CI](https://github.com/aigabutbut/ai-queue-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/aigabutbut/ai-queue-worker/actions/workflows/ci.yml)
+
 Worker Python asinkron yang mengambil job AI dari **NATS JetStream** (`jobs.ai.process`), meneruskannya ke
 **llama.cpp** (`/v1/chat/completions`, OpenAI-compatible), lalu menyimpan hasil ke file JSON dan/atau
 mem-publish ke `jobs.ai.completed`. Kegagalan berulang & llama.cpp yang mati dilaporkan ke Telegram.
@@ -147,6 +149,13 @@ tanpa inference ulang, payload invalid → DLQ, 503 terus-menerus → 3 percobaa
 job lebih lama dari `ack_wait` dijaga heartbeat + alert pemulihan, metrics Prometheus, log JSON,
 SIGTERM menyelesaikan job berjalan (< 10 detik), shutdown timeout → job di-nak dan diselesaikan worker
 berikutnya, dan consumer tanpa pesan menggantung.
+
+### CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) berjalan pada push ke `main` dan setiap pull request:
+`ruff`, unit test (Python 3.11–3.13), E2E dengan nats-server 2.12.7 (log diunggah sebagai artifact bila
+gagal), serta build image Docker + smoke test (user non-root, exit code konfigurasi invalid / NATS tak
+terjangkau).
 
 ## Observability
 
