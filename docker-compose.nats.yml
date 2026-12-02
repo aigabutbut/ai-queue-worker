@@ -1,0 +1,37 @@
+# NATS JetStream untuk homelab yang belum punya NATS. Dipakai sebagai file tambahan:
+#   docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml up -d
+#   Portainer: Stack → Repository → "Additional paths": docker-compose.nats.yml
+# Set NATS_URL=nats://nats:4222 dan NATS_CREATE_STREAM_IF_MISSING=true di environment stack.
+# Port 4222 (client) dan 8222 (monitoring, untuk Gatus) dibuka ke LAN. Tanpa autentikasi:
+# batasi dengan firewall jika LAN tidak tepercaya.
+
+services:
+  nats:
+    image: nats:2.12.7-alpine
+    command: ["--name", "homelab-nats", "-js", "-sd", "/data", "-m", "8222"]
+    restart: unless-stopped
+    ports:
+      - "${NATS_HOST_PORT:-4222}:4222"
+      - "${NATS_MONITOR_HOST_PORT:-8222}:8222"
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  worker:
+    depends_on:
+      nats:
+        condition: service_healthy
+
+volumes:
+  nats-data:
+    name: ai-queue-worker-nats-data

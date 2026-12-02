@@ -125,6 +125,10 @@ Portainer → Registries.
 4. Update: push ke `main` → tunggu CI hijau → di Stack klik **Pull and redeploy** (atau aktifkan
    *GitOps updates*). Pin versi tertentu dengan variabel `IMAGE_TAG=sha-<commit>`.
 
+Belum punya NATS? Tambahkan `docker-compose.nats.yml` di **Additional paths** stack: NATS 2.12.7 dengan
+JetStream (volume `ai-queue-worker-nats-data`, port 4222 + monitoring 8222), lalu set
+`NATS_URL=nats://nats:4222` dan `NATS_CREATE_STREAM_IF_MISSING=true`.
+
 Jika NATS atau llama.cpp berjalan sebagai container di network Docker lain pada host yang sama, aktifkan
 blok `networks` di `docker-compose.portainer.yml` dan gunakan nama container-nya di `NATS_URL` /
 `LLM_BASE_URL`. llama.cpp yang berjalan langsung di host VM dapat diakses lewat

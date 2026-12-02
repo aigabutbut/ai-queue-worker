@@ -120,6 +120,7 @@ jobs:
           docker compose -f docker-compose.portainer.yml config --quiet
           cp .env.example stack.env
           docker compose -f docker-compose.portainer.yml config --quiet
+          docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml config --quiet
 
   publish:
     name: Publish image to GHCR
