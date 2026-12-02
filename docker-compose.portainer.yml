@@ -1,0 +1,55 @@
+# Stack Portainer: Stacks → Add stack → Repository
+#   Repository URL : https://github.com/aigabutbut/ai-queue-worker
+#   Reference      : refs/heads/main
+#   Compose path   : docker-compose.portainer.yml
+#   Environment    : isi variabel (atau "Load variables from .env file" dari .env.example yang sudah diedit).
+#
+# Portainer menyimpan variabel tersebut sebagai `stack.env` di samping file ini; worker membacanya lewat
+# env_file. Image dibangun & dipublish oleh CI (job "Publish image to GHCR") setiap push ke main.
+
+services:
+  worker:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG:-latest}
+    pull_policy: always
+    env_file:
+      - path: stack.env
+        required: false
+    environment:
+      OUTPUT_DIR: /data/results
+      ALIVE_FILE: /tmp/worker.alive
+    init: true                      # tini sebagai PID 1, meneruskan SIGTERM
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 75s          # harus > SHUTDOWN_TIMEOUT (default 60s)
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - results:/data/results
+    ports:
+      - "${METRICS_HOST_PORT:-9108}:9108"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # llama.cpp yang berjalan langsung di host VM
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Jika NATS / llama.cpp berjalan sebagai container di network Docker lain di host yang sama,
+    # aktifkan bagian ini (dan `networks:` di bawah) lalu pakai nama container-nya di NATS_URL/LLM_BASE_URL.
+    # networks: [default, empire]
+
+volumes:
+  results:
+    name: ai-queue-worker-results
+
+# networks:
+#   empire:
+#     external: true
+#     name: <nama-network-nats-existing>

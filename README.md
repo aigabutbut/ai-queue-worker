@@ -107,6 +107,29 @@ docker compose up -d --build
 docker compose logs -f worker
 ```
 
+### Deploy lewat Portainer
+
+CI mem-publish image `ghcr.io/aigabutbut/ai-queue-worker` (tag `latest` dan `sha-<commit>`) setiap push ke
+`main` yang lulus semua test. Jika package GHCR masih private, jadikan public (GitHub → Packages →
+ai-queue-worker → Package settings) atau tambahkan registry `ghcr.io` beserta token `read:packages` di
+Portainer → Registries.
+
+1. Portainer → **Stacks → Add stack → Repository**
+   - Repository URL: `https://github.com/aigabutbut/ai-queue-worker`, Reference: `refs/heads/main`
+   - Compose path: `docker-compose.portainer.yml`
+2. **Environment variables**: isi minimal `NATS_URL`, `LLM_BASE_URL`, `LLM_MODEL`, `WORKER_ID`, serta
+   `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` — atau *Load variables from .env file* dari `.env.example`
+   yang sudah diedit. Portainer menyimpannya sebagai `stack.env`, yang dibaca worker lewat `env_file`.
+3. Deploy. Hasil file tersimpan di volume `ai-queue-worker-results`; metrics di port `METRICS_HOST_PORT`
+   (default 9108).
+4. Update: push ke `main` → tunggu CI hijau → di Stack klik **Pull and redeploy** (atau aktifkan
+   *GitOps updates*). Pin versi tertentu dengan variabel `IMAGE_TAG=sha-<commit>`.
+
+Jika NATS atau llama.cpp berjalan sebagai container di network Docker lain pada host yang sama, aktifkan
+blok `networks` di `docker-compose.portainer.yml` dan gunakan nama container-nya di `NATS_URL` /
+`LLM_BASE_URL`. llama.cpp yang berjalan langsung di host VM dapat diakses lewat
+`http://host.docker.internal:8080`.
+
 Stream di NATS existing (sekali saja, oleh pemilik stream), contoh dengan `nats` CLI:
 
 ```bash
