@@ -1,0 +1,170 @@
+"""Seluruh konfigurasi worker, dibaca dari environment / file `.env`."""
+
+from __future__ import annotations
+
+import json
+import socket
+from enum import StrEnum
+from functools import cached_property
+from typing import Annotated
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class OutputMode(StrEnum):
+    FILE = "file"
+    NATS = "nats"
+    BOTH = "both"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # --- identitas ---------------------------------------------------------
+    worker_id: str = Field(default_factory=socket.gethostname, min_length=1, max_length=64)
+    log_level: str = "INFO"
+
+    # --- NATS / JetStream --------------------------------------------------
+    nats_url: str = "nats://localhost:4222"
+    nats_user: str | None = None
+    nats_password: SecretStr | None = None
+    nats_token: SecretStr | None = None
+    nats_stream: str = "AI_JOBS"
+    nats_stream_subjects: Annotated[list[str], NoDecode] = ["jobs.ai.>"]
+    nats_subject: str = "jobs.ai.process"
+    nats_durable: str = "ai-queue-worker"
+    nats_completed_subject: str = "jobs.ai.completed"
+    nats_dlq_subject: str = "jobs.ai.dlq"
+    nats_kv_bucket: str = "AI_JOB_STATE"
+    nats_kv_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=300)
+    nats_ensure_stream: bool = False
+    nats_create_stream_if_missing: bool = False
+    nats_ack_wait: float = Field(default=60.0, ge=5)
+    nats_max_deliver: int = Field(default=5, ge=2)
+    nats_max_ack_pending: int | None = Field(default=None, ge=1)
+    nats_connect_timeout: float = Field(default=60.0, gt=0)
+    nats_fetch_timeout: float = Field(default=2.0, gt=0, le=30)
+    nats_publish_timeout: float = Field(default=5.0, gt=0)
+    nats_nak_delay_base: float = Field(default=5.0, ge=0)
+    nats_nak_delay_max: float = Field(default=120.0, ge=0)
+
+    # --- kapasitas & batas -------------------------------------------------
+    max_processing_attempts: int = Field(default=3, ge=1)
+    worker_concurrency: int = Field(default=2, ge=1, le=256)
+    llm_max_concurrency: int = Field(default=1, ge=1, le=64)
+    max_payload_bytes: int = Field(default=256 * 1024, ge=1024)
+    kv_max_result_bytes: int = Field(default=512 * 1024, ge=1024)
+
+    # --- llama.cpp ---------------------------------------------------------
+    llm_base_url: str = "http://host.docker.internal:8080"
+    llm_model: str = "local-model"
+    llm_api_key: SecretStr | None = None
+    llm_connect_timeout: float = Field(default=10.0, gt=0)
+    llm_read_timeout: float = Field(default=240.0, gt=0)
+    llm_queue_timeout: float = Field(default=120.0, gt=0)
+    job_timeout: float = Field(default=300.0, gt=0)
+    llm_max_retries: int = Field(default=3, ge=0, le=10)
+    llm_backoff_base: float = Field(default=1.0, ge=0)
+    llm_backoff_max: float = Field(default=30.0, ge=0)
+    llm_max_tokens_cap: int = Field(default=4096, ge=1)
+    llm_default_max_tokens: int = Field(default=1024, ge=1)
+    llm_health_interval: float = Field(default=30.0, ge=1)
+    llm_health_fail_threshold: int = Field(default=3, ge=1)
+
+    # --- output ------------------------------------------------------------
+    output_mode: OutputMode = OutputMode.BOTH
+    output_dir: str = "/data/results"
+
+    # --- alerting ----------------------------------------------------------
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    alert_failure_threshold: int = Field(default=3, ge=1)
+    alert_cooldown_seconds: float = Field(default=600.0, ge=0)
+
+    # --- operasional -------------------------------------------------------
+    metrics_port: int = Field(default=9108, ge=0, le=65535)  # 0 = nonaktif
+    shutdown_timeout: float = Field(default=60.0, gt=0)
+    alive_file: str = "/tmp/worker.alive"
+
+    @field_validator("nats_stream_subjects", mode="before")
+    @classmethod
+    def _split_subjects(cls, v: object) -> object:
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith("["):
+                return json.loads(v)
+            return [s.strip() for s in v.split(",") if s.strip()]
+        return v
+
+    @field_validator("log_level")
+    @classmethod
+    def _upper_level(cls, v: str) -> str:
+        v = v.upper()
+        if v not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(f"LOG_LEVEL tidak valid: {v}")
+        return v
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _strip_url(cls, v: str) -> str:
+        v = v.rstrip("/")
+        if v.endswith("/v1"):
+            v = v[: -len("/v1")]
+        return v
+
+    @model_validator(mode="after")
+    def _cross_field(self) -> Settings:
+        if self.max_processing_attempts >= self.nats_max_deliver:
+            raise ValueError(
+                "MAX_PROCESSING_ATTEMPTS harus < NATS_MAX_DELIVER agar worker sempat "
+                "memindahkan pesan ke DLQ sebelum JetStream berhenti redeliver"
+            )
+        if self.llm_max_concurrency > self.worker_concurrency:
+            raise ValueError("LLM_MAX_CONCURRENCY tidak boleh > WORKER_CONCURRENCY")
+        if self.nats_max_ack_pending is not None and self.nats_max_ack_pending < self.worker_concurrency:
+            raise ValueError("NATS_MAX_ACK_PENDING harus >= WORKER_CONCURRENCY")
+        if self.llm_default_max_tokens > self.llm_max_tokens_cap:
+            raise ValueError("LLM_DEFAULT_MAX_TOKENS tidak boleh > LLM_MAX_TOKENS_CAP")
+        if self.nats_ack_wait < 3 * self.heartbeat_interval:
+            raise ValueError("NATS_ACK_WAIT terlalu kecil untuk interval heartbeat")
+        if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
+            raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
+        return self
+
+    # --- nilai turunan -----------------------------------------------------
+    @property
+    def heartbeat_interval(self) -> float:
+        """`in_progress()` dikirim 4x per ack_wait sehingga selalu ada margin."""
+        return max(1.0, self.nats_ack_wait / 4)
+
+    @property
+    def effective_max_ack_pending(self) -> int:
+        return self.nats_max_ack_pending or self.worker_concurrency
+
+    @property
+    def lease_seconds(self) -> float:
+        """Lama klaim `processing` di KV dianggap masih dipegang worker."""
+        return self.llm_queue_timeout + self.job_timeout + 30.0
+
+    @property
+    def telegram_enabled(self) -> bool:
+        return bool(self.telegram_bot_token and self.telegram_chat_id)
+
+    @cached_property
+    def writes_file(self) -> bool:
+        return self.output_mode in (OutputMode.FILE, OutputMode.BOTH)
+
+    @cached_property
+    def publishes_nats(self) -> bool:
+        return self.output_mode in (OutputMode.NATS, OutputMode.BOTH)
+
+    def nak_delay(self, attempt: int) -> float:
+        attempt = max(1, attempt)
+        return min(self.nats_nak_delay_max, self.nats_nak_delay_base * (2 ** (attempt - 1)))

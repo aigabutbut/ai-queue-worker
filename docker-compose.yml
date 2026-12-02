@@ -1,0 +1,68 @@
+# Default: worker menjadi CLIENT ke NATS JetStream yang sudah ada di homelab (NATS_URL di .env).
+# Untuk uji lokal dengan NATS sementara:  docker compose --profile dev up -d
+#   lalu set NATS_URL=nats://nats:4222 dan NATS_CREATE_STREAM_IF_MISSING=true di .env.
+
+services:
+  worker:
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-10001}
+        APP_GID: ${APP_GID:-10001}
+    image: ai-queue-worker:0.1.0
+    env_file: .env
+    init: true                      # tini sebagai PID 1, meneruskan SIGTERM
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 75s          # harus > SHUTDOWN_TIMEOUT (default 60s)
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./data/results:/data/results
+    ports:
+      - "${METRICS_BIND:-127.0.0.1}:${METRICS_HOST_PORT:-9108}:9108"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # llama.cpp yang berjalan di host
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Jika NATS existing berjalan di jaringan Docker lain, sambungkan di sini:
+    # networks: [default, empire]
+
+  nats:
+    image: nats:2.12-alpine
+    profiles: ["dev"]
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - nats-data:/data
+
+  # Contoh llama.cpp dalam container (opsional; sesuaikan model & GPU):
+  # llama:
+  #   image: ghcr.io/ggml-org/llama.cpp:server-cuda
+  #   command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080",
+  #             "--parallel", "1", "-c", "8192", "-ngl", "99"]
+  #   volumes: ["./models:/models:ro"]
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+
+volumes:
+  nats-data:
+
+# networks:
+#   empire:
+#     external: true
+#     name: <nama-network-nats-existing>

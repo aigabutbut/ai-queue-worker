@@ -1,0 +1,209 @@
+import asyncio
+import json
+
+import pytest
+
+from ai_worker.errors import PermanentJobError, TransientLLMError
+from ai_worker.models import JobState, JobStatus
+from conftest import FakeJS, FakeMsg, job, make_settings, ok_response
+
+
+async def state_of(h, job_id="job-1") -> JobState:
+    st, _ = await h.store.get(job_id)
+    return st
+
+
+async def test_success_stores_result_then_acks(make_harness, settings, tmp_path):
+    h = make_harness(ok_response("jawaban"))
+    msg = FakeMsg(job(metadata={"agent": "architect"}))
+    await h.processor.handle(msg)
+
+    assert msg.actions == [("ack", None)]
+    st = await state_of(h)
+    assert st.status == JobStatus.COMPLETED and st.result.output == "jawaban" and st.result_stored
+    published = h.js.on(settings.nats_completed_subject)
+    assert published[0]["job_id"] == "job-1" and published[0]["metadata"] == {"agent": "architect"}
+    assert h.js.published[0][2] == {"Nats-Msg-Id": "result-job-1"}
+    saved = json.loads((tmp_path / "results" / "job-1.json").read_text())
+    assert saved["output"] == "jawaban" and saved["attempt"] == 1
+
+
+async def test_completed_job_is_not_reprocessed(make_harness, settings):
+    h = make_harness(ok_response("pertama"))
+    await h.processor.handle(FakeMsg(job()))
+    dup = FakeMsg(job(), num_delivered=2)
+    await h.processor.handle(dup)
+
+    assert h.llm.calls == 1  # inference hanya sekali
+    assert dup.actions == [("ack", None)]
+    # Hasil tersimpan dipublish ulang (dedup oleh Nats-Msg-Id yang sama).
+    assert [p["output"] for p in h.js.on(settings.nats_completed_subject)] == ["pertama", "pertama"]
+
+
+async def test_invalid_job_goes_to_dlq_then_term(make_harness, settings):
+    h = make_harness()
+    msg = FakeMsg(b'{"job_id": 1}', stream_seq=42)
+    await h.processor.handle(msg)
+
+    assert msg.actions == [("term", None)]
+    letter = h.js.on(settings.nats_dlq_subject)[0]
+    assert letter["reason"] == "invalid_job" and letter["stream_sequence"] == 42
+    assert h.js.published[0][2] == {"Nats-Msg-Id": "dlq-42"}
+    assert h.llm.calls == 0
+
+
+async def test_dlq_publish_failure_naks_instead_of_term(make_harness, settings):
+    h = make_harness(js=FakeJS(fail_subjects={settings.nats_dlq_subject}))
+    msg = FakeMsg(b"garbage")
+    await h.processor.handle(msg)
+    assert [a for a, _ in msg.actions] == ["nak"]
+
+
+async def test_permanent_llm_error_dead_letters(make_harness, settings):
+    h = make_harness(PermanentJobError("HTTP 400"))
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+
+    assert msg.final == "term"
+    assert h.js.on(settings.nats_dlq_subject)[0]["reason"] == "permanent_failure"
+    assert (await state_of(h)).status == JobStatus.FAILED
+    # Redelivery job yang sudah failed → ack tanpa inference.
+    again = FakeMsg(job(), num_delivered=2)
+    await h.processor.handle(again)
+    assert again.actions == [("ack", None)] and h.llm.calls == 1
+
+
+async def test_transient_failure_naks_with_backoff_and_releases_lease(make_harness):
+    h = make_harness(TransientLLMError("503"))
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+
+    assert msg.actions == [("nak", 1.0)]
+    st = await state_of(h)
+    assert st.status == JobStatus.RETRY_WAIT and st.attempts == 1
+
+
+async def test_attempts_exhausted_go_to_dlq(make_harness, settings):
+    h = make_harness(TransientLLMError("down"), TransientLLMError("down"), TransientLLMError("down"))
+    for n in (1, 2, 3):
+        msg = FakeMsg(job(), num_delivered=n)
+        await h.processor.handle(msg)
+    assert msg.final == "term"
+    letter = h.js.on(settings.nats_dlq_subject)[0]
+    assert letter["reason"] == "retries_exhausted:llm_unavailable" and letter["attempts"] == 3
+    assert h.alerter.consecutive_failures == 3
+
+
+async def test_last_jetstream_delivery_goes_to_dlq(make_harness, settings):
+    h = make_harness(TransientLLMError("down"))
+    msg = FakeMsg(job(), num_delivered=settings.nats_max_deliver)
+    await h.processor.handle(msg)
+    assert msg.final == "term"
+
+
+async def test_job_timeout_naks(make_harness, tmp_path):
+    s = make_settings(output_dir=str(tmp_path), job_timeout=0.05)
+
+    async def slow():
+        await asyncio.sleep(5)
+
+    h = make_harness(slow, settings_obj=s)
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "nak"
+    assert (await state_of(h)).error.startswith("inference melebihi JOB_TIMEOUT")
+
+
+async def test_llm_queue_timeout_does_not_count_attempt(make_harness, tmp_path):
+    s = make_settings(output_dir=str(tmp_path), llm_queue_timeout=0.05)
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()  # GPU "penuh"
+    h = make_harness(settings_obj=s, semaphore=sem)
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "nak" and h.llm.calls == 0
+    assert (await state_of(h)).attempts == 0
+
+
+async def test_job_claimed_by_other_worker_is_delayed(make_harness):
+    import time
+    h = make_harness()
+    await h.store.claim("job-1", JobState(status=JobStatus.PROCESSING, worker_id="other",
+                                          attempts=1, lease_until=time.time() + 60), None)
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "nak" and h.llm.calls == 0
+
+
+async def test_expired_lease_is_reclaimed(make_harness):
+    h = make_harness(ok_response())
+    await h.store.claim("job-1", JobState(status=JobStatus.PROCESSING, worker_id="crashed",
+                                          attempts=1, lease_until=0), None)
+    msg = FakeMsg(job(), num_delivered=2)
+    await h.processor.handle(msg)
+    assert msg.final == "ack"
+    assert (await state_of(h)).result.attempt == 2
+
+
+async def test_sink_failure_naks_and_redelivery_replays_without_inference(make_harness, settings):
+    js = FakeJS(fail_subjects={settings.nats_completed_subject})
+    h = make_harness(ok_response("hasil"), js=js)
+    first = FakeMsg(job())
+    await h.processor.handle(first)
+    assert first.final == "nak"
+    assert (await state_of(h)).status == JobStatus.COMPLETED  # hasil sudah durabel di KV
+
+    js.fail_subjects.clear()
+    second = FakeMsg(job(), num_delivered=2)
+    await h.processor.handle(second)
+    assert second.final == "ack" and h.llm.calls == 1
+    assert h.js.on(settings.nats_completed_subject)[0]["output"] == "hasil"
+
+
+async def test_heartbeat_runs_while_waiting(make_harness, tmp_path):
+    s = make_settings(output_dir=str(tmp_path), nats_ack_wait=5, job_timeout=5)  # heartbeat tiap 1.25s
+
+    async def slow():
+        await asyncio.sleep(1.4)
+        return ok_response()
+
+    h = make_harness(slow, settings_obj=s)
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.in_progress_count >= 1 and msg.final == "ack"
+
+
+async def test_cancel_releases_lease_and_naks(make_harness):
+    started = asyncio.Event()
+
+    async def hang():
+        started.set()
+        await asyncio.sleep(60)
+
+    h = make_harness(hang)
+    msg = FakeMsg(job())
+    task = asyncio.create_task(h.processor.handle(msg))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert msg.actions == [("nak", None)]
+    st = await state_of(h)
+    assert st.status == JobStatus.RETRY_WAIT and st.attempts == 0
+
+
+async def test_same_job_id_concurrently_is_deferred(make_harness):
+    gate = asyncio.Event()
+
+    async def wait_gate():
+        await gate.wait()
+        return ok_response()
+
+    h = make_harness(wait_gate)
+    m1, m2 = FakeMsg(job(), stream_seq=1), FakeMsg(job(), stream_seq=2)
+    t1 = asyncio.create_task(h.processor.handle(m1))
+    await asyncio.sleep(0.01)
+    await h.processor.handle(m2)
+    gate.set()
+    await t1
+    assert m1.final == "ack" and m2.final == "nak" and h.llm.calls == 1

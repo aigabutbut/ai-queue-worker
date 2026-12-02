@@ -1,0 +1,186 @@
+# ai-queue-worker
+
+Worker Python asinkron yang mengambil job AI dari **NATS JetStream** (`jobs.ai.process`), meneruskannya ke
+**llama.cpp** (`/v1/chat/completions`, OpenAI-compatible), lalu menyimpan hasil ke file JSON dan/atau
+mem-publish ke `jobs.ai.completed`. Kegagalan berulang & llama.cpp yang mati dilaporkan ke Telegram.
+
+```
+Producer/agents ──► NATS JetStream (AI_JOBS, durable pull consumer)
+                         │
+                         ▼
+                  ai-queue-worker ──► JetStream KV AI_JOB_STATE (idempotency)
+                  │  validasi → klaim (CAS) → LLM semaphore → llama.cpp (retry + timeout)
+                  │
+                  ├─► file /data/results/<job_id>.json   ┐ hasil durabel → ack
+                  ├─► jobs.ai.completed (PubAck)          ┘
+                  ├─► jobs.ai.dlq (PubAck → term)  gagal permanen / percobaan habis
+                  └─► Telegram (non-kritis)
+```
+
+## Kontrak sistem
+
+1. **Delivery guarantee: at-least-once.** Idempotency berbasis `job_id` mencegah inference ulang untuk job
+   yang sudah selesai, tetapi inference + penyimpanan hasil bukan transaksi atomik. Konsumen
+   `jobs.ai.completed` **wajib** dedup berdasarkan `job_id`. Publish hasil memakai header
+   `Nats-Msg-Id: result-<job_id>` (dedup JetStream dalam `duplicate_window`).
+2. **Sumber kebenaran status job: JetStream KV** bucket `AI_JOB_STATE` (key = `job_id`, TTL default 7 hari).
+   Status: `processing` (dengan lease) → `retry_wait` → `completed` | `failed`. Status `queued` milik
+   producer/stream, bukan ditulis worker.
+3. **NATS ownership:** worker **tidak pernah mengubah stream yang sudah ada**. Stream wajib ada dan
+   mencakup `NATS_SUBJECT`; `NATS_ENSURE_STREAM=true` menambah validasi (subject completed/DLQ harus
+   ditangkap stream). Stream hanya dibuat jika `NATS_CREATE_STREAM_IF_MISSING=true` (untuk dev).
+   Yang dikelola worker: consumer durable `NATS_DURABLE` (create-or-update) dan bucket KV.
+
+## Format pesan
+
+**Job** (`jobs.ai.process`):
+
+```json
+{
+  "schema_version": 1,
+  "job_id": "3f2a9c1e-arsitek-001",
+  "prompt": "Ringkas arsitektur NATS JetStream",      // atau "messages": [{"role":"user","content":"..."}]
+  "system_prompt": "Jawab singkat dalam Bahasa Indonesia",
+  "model": null,
+  "params": {"temperature": 0.7, "max_tokens": 512},
+  "metadata": {"agent": "architect"}
+}
+```
+
+- `job_id`: `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$` (dipakai sebagai key KV & nama file).
+- Isi tepat salah satu dari `prompt` / `messages`.
+- `params` yang diizinkan: `temperature, top_p, top_k, max_tokens, stop, seed, presence_penalty,
+  frequency_penalty`; field lain ditolak. `max_tokens` ≤ `LLM_MAX_TOKENS_CAP`.
+- Ukuran payload ≤ `MAX_PAYLOAD_BYTES`.
+
+**Hasil** (`jobs.ai.completed` dan `OUTPUT_DIR/<job_id>.json`): `job_id, status, output, model,
+finish_reason, usage, attempt, llm_attempts, duration_ms, worker_id, completed_at, metadata`.
+
+**DLQ** (`jobs.ai.dlq`): `job_id, reason, error, attempts, delivery_count, worker_id, original_subject,
+stream_sequence, original_payload, failed_at`.
+
+## Semantik retry & kegagalan
+
+| Kondisi | Tindakan |
+|---|---|
+| HTTP 408/425/429/5xx, timeout/koneksi | Retry HTTP dengan exponential backoff + jitter (maks `LLM_MAX_RETRIES`, menghormati `Retry-After`) |
+| HTTP 4xx lainnya dari llama.cpp | Gagal permanen → DLQ |
+| Payload/schema tidak valid | DLQ |
+| Retry HTTP habis atau `JOB_TIMEOUT` terlampaui | `nak(delay)` dengan backoff (`NATS_NAK_DELAY_BASE`·2ⁿ, maks `NATS_NAK_DELAY_MAX`) |
+| Percobaan ke-`MAX_PROCESSING_ATTEMPTS` gagal, atau delivery terakhir JetStream | DLQ |
+| Slot inference penuh > `LLM_QUEUE_TIMEOUT` | `nak` — tidak dihitung sebagai percobaan |
+| Sink gagal setelah hasil tersimpan di KV | `nak` → redelivery mengirim ulang hasil dari KV **tanpa inference** |
+
+- Dua lapis retry terpisah: `llm_attempt` (HTTP, di dalam satu delivery) dan `attempt` (pemrosesan,
+  dihitung di KV, lewat redelivery JetStream). `MAX_PROCESSING_ATTEMPTS < NATS_MAX_DELIVER` divalidasi
+  saat start.
+- **Urutan DLQ:** publish DLQ → tunggu PubAck → KV `failed` → `term()`. Jika publish DLQ gagal, pesan
+  **tidak** di-term (di-`nak`) dan alert dikirim.
+- Advisory `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<durable>` di-log + alert sebagai jaring
+  pengaman.
+
+## Concurrency, backpressure & GPU
+
+- `WORKER_CONCURRENCY` — job in-flight per instance. Loop hanya `fetch(batch = slot kosong)`, dan
+  consumer memakai `max_ack_pending = NATS_MAX_ACK_PENDING` (default = `WORKER_CONCURRENCY`).
+- `LLM_MAX_CONCURRENCY` — inference aktif bersamaan (semaphore). Samakan dengan `--parallel` llama.cpp
+  dan kapasitas VRAM (mis. GPU 8 GB + model 9B → `1`).
+- Heartbeat `in_progress()` berjalan sejak pesan diterima (termasuk saat menunggu semaphore) setiap
+  `NATS_ACK_WAIT/4` detik.
+- Beberapa instance boleh memakai durable yang sama; set `NATS_MAX_ACK_PENDING` = jumlah instance ×
+  concurrency. Klaim KV (CAS + lease) mencegah dua worker memproses `job_id` yang sama.
+
+## Graceful shutdown
+
+`SIGTERM`/`SIGINT` → berhenti fetch → tunggu job berjalan hingga `SHUTDOWN_TIMEOUT` → job tersisa
+dibatalkan, lease KV dilepas, pesan di-`nak()` (segera dikirim ulang) → `drain()` koneksi NATS.
+Sinyal kedua membatalkan job segera. `stop_grace_period` di compose (75s) harus > `SHUTDOWN_TIMEOUT`.
+
+## Menjalankan
+
+```bash
+cp .env.example .env          # isi NATS_URL, LLM_BASE_URL, Telegram
+mkdir -p data/results && sudo chown 10001:10001 data/results   # UID user container
+docker compose up -d --build
+docker compose logs -f worker
+```
+
+Stream di NATS existing (sekali saja, oleh pemilik stream), contoh dengan `nats` CLI:
+
+```bash
+nats stream add AI_JOBS --subjects 'jobs.ai.>' --storage file --retention limits --dupe-window 2m --defaults
+```
+
+Uji lokal dengan NATS sementara:
+
+```bash
+# .env: NATS_URL=nats://nats:4222, NATS_CREATE_STREAM_IF_MISSING=true
+docker compose --profile dev up -d --build
+python scripts/publish_job.py --url nats://localhost:4222 --prompt "Halo" --wait
+```
+
+Pengembangan:
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev]'
+pytest -q && ruff check src tests
+```
+
+### Uji end-to-end
+
+`tests/e2e/` menjalankan **nats-server nyata**, fake llama.cpp + fake Telegram
+([fake_llama.py](tests/e2e/fake_llama.py)), dan worker sebagai subprocess (`python -m ai_worker`).
+Tidak ikut `pytest` biasa; butuh binary `nats-server` (di PATH atau lewat `NATS_SERVER_BIN`),
+jika tidak ada test-nya di-skip.
+
+```bash
+curl -sSfL https://github.com/nats-io/nats-server/releases/download/v2.12.7/nats-server-v2.12.7-linux-amd64.tar.gz | tar xz -C /tmp
+```
+
+```bash
+NATS_SERVER_BIN=/tmp/nats-server-v2.12.7-linux-amd64/nats-server pytest -m e2e -v
+```
+
+Skenario (±30 detik, berurutan dalam satu stack): job sukses (completed + file + KV), duplikat `job_id`
+tanpa inference ulang, payload invalid → DLQ, 503 terus-menerus → 3 percobaan lalu DLQ + alert Telegram,
+job lebih lama dari `ack_wait` dijaga heartbeat + alert pemulihan, metrics Prometheus, log JSON,
+SIGTERM menyelesaikan job berjalan (< 10 detik), shutdown timeout → job di-nak dan diselesaikan worker
+berikutnya, dan consumer tanpa pesan menggantung.
+
+## Observability
+
+- Log JSON ke stdout: `ts, level, logger, msg, service, worker_id, job_id, attempt, llm_attempt,
+  delivery_count, stream_seq, duration_ms, error`.
+- Prometheus di `:9108/metrics` (`METRICS_PORT=0` untuk menonaktifkan):
+  `ai_worker_jobs_processed_total{status}`, `ai_worker_jobs_failed_total{reason}`,
+  `ai_worker_llm_latency_seconds`, `ai_worker_queue_wait_seconds`, `ai_worker_active_jobs`,
+  `ai_worker_llm_active_requests`, `ai_worker_llm_up`.
+- Telegram: kegagalan beruntun ≥ `ALERT_FAILURE_THRESHOLD`, llama.cpp tidak merespons
+  (`LLM_HEALTH_FAIL_THRESHOLD` health check berturut), publish DLQ gagal, max-deliveries advisory, serta
+  pesan pemulihan. Cooldown per jenis alert (`ALERT_COOLDOWN_SECONDS`). Kegagalan kirim hanya di-log.
+- Docker HEALTHCHECK: fetch loop menyentuh `/tmp/worker.alive`; unhealthy jika > 60 detik.
+
+## Struktur
+
+```
+src/ai_worker/
+  config.py      Settings (pydantic-settings) + validasi lintas-field
+  models.py      JobRequest / JobResult / JobState / DeadLetter
+  processor.py   siklus hidup satu pesan (ack/nak/term)
+  worker.py      koneksi NATS, stream/consumer/KV, fetch loop, shutdown
+  llm_client.py  klien llama.cpp + retry
+  state.py       JobStateStore (JetStream KV, CAS)
+  sinks.py       FileSink (atomik) / NatsSink (PubAck)
+  dlq.py         DeadLetterPublisher
+  alerter.py     TelegramAlerter
+  heartbeat.py   in_progress() berkala
+  metrics.py     Prometheus
+  log.py         JSON logging + konteks per task
+```
+
+## Roadmap
+
+- **V2** — beberapa instance worker, concurrency sadar-resource.
+- **V3** — routing per model/GPU: subject & durable berbeda per jenis job (coding, analysis, embedding…).
+- **V4** — integrasi Scheduler, Supervisor, dan Agent Lifecycle Controller.

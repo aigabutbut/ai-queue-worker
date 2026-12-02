@@ -1,0 +1,153 @@
+"""Schema job, hasil, dan status job (JetStream KV)."""
+
+from __future__ import annotations
+
+import time
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+
+from .errors import InvalidJobError
+
+SCHEMA_VERSION = 1
+# Dipakai juga sebagai key KV & nama file → dibatasi ke karakter aman.
+JOB_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+
+
+def utcnow() -> datetime:
+    return datetime.now(tz=UTC)
+
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1)
+
+
+class GenerationParams(BaseModel):
+    """Parameter sampling yang diizinkan. Field lain ditolak (extra=forbid)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=1000)
+    max_tokens: int | None = Field(default=None, ge=1)
+    stop: list[str] | None = Field(default=None, max_length=8)
+    seed: int | None = None
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+
+    @field_validator("max_tokens")
+    @classmethod
+    def _cap_tokens(cls, v: int | None, info: ValidationInfo) -> int | None:
+        cap = (info.context or {}).get("max_tokens_cap")
+        if v is not None and cap is not None and v > cap:
+            raise ValueError(f"max_tokens {v} melebihi batas {cap}")
+        return v
+
+
+class JobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    job_id: str = Field(pattern=JOB_ID_PATTERN)
+    messages: list[ChatMessage] | None = Field(default=None, min_length=1, max_length=200)
+    prompt: str | None = Field(default=None, min_length=1)
+    system_prompt: str | None = None
+    model: str | None = Field(default=None, max_length=200)
+    params: GenerationParams = Field(default_factory=GenerationParams)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _one_input(self) -> JobRequest:
+        if (self.messages is None) == (self.prompt is None):
+            raise ValueError("isi tepat salah satu dari 'messages' atau 'prompt'")
+        return self
+
+    def chat_messages(self) -> list[dict[str, str]]:
+        msgs: list[dict[str, str]] = []
+        if self.system_prompt:
+            msgs.append({"role": "system", "content": self.system_prompt})
+        if self.messages is not None:
+            msgs.extend(m.model_dump() for m in self.messages)
+        else:
+            msgs.append({"role": "user", "content": self.prompt or ""})
+        return msgs
+
+
+def parse_job(data: bytes, *, max_bytes: int, max_tokens_cap: int) -> JobRequest:
+    """Validasi ukuran + schema. Selalu melempar InvalidJobError bila gagal."""
+    if len(data) > max_bytes:
+        raise InvalidJobError(f"payload {len(data)} byte melebihi batas {max_bytes}")
+    try:
+        return JobRequest.model_validate_json(data, context={"max_tokens_cap": max_tokens_cap})
+    except ValidationError as exc:
+        errors = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc']) or '<root>'}: {e['msg']}" for e in exc.errors()[:5]
+        )
+        raise InvalidJobError(errors) from exc
+
+
+class JobResult(BaseModel):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    job_id: str
+    status: Literal["completed"] = "completed"
+    output: str
+    model: str | None = None
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    attempt: int
+    llm_attempts: int
+    duration_ms: int
+    worker_id: str
+    completed_at: datetime = Field(default_factory=utcnow)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class JobStatus(StrEnum):
+    PROCESSING = "processing"
+    RETRY_WAIT = "retry_wait"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class JobState(BaseModel):
+    """Nilai di bucket KV `AI_JOB_STATE`, key = job_id."""
+
+    status: JobStatus
+    worker_id: str
+    attempts: int = 0
+    lease_until: float = 0.0  # epoch detik; hanya bermakna saat PROCESSING
+    updated_at: datetime = Field(default_factory=utcnow)
+    error: str | None = None
+    result: JobResult | None = None
+    result_stored: bool = False
+
+    def lease_active(self, now: float | None = None) -> bool:
+        return self.status == JobStatus.PROCESSING and self.lease_until > (now or time.time())
+
+
+class DeadLetter(BaseModel):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    job_id: str | None
+    reason: str
+    error: str
+    attempts: int
+    delivery_count: int
+    worker_id: str
+    original_subject: str
+    stream_sequence: int | None
+    original_payload: str
+    failed_at: datetime = Field(default_factory=utcnow)

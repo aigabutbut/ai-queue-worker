@@ -1,0 +1,181 @@
+"""Helper E2E: menjalankan nats-server nyata, fake llama.cpp, dan worker sebagai subprocess."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROJECT_SRC = HERE.parents[1] / "src"
+
+
+def find_nats_server() -> str | None:
+    """`NATS_SERVER_BIN` atau `nats-server` di PATH."""
+    explicit = os.environ.get("NATS_SERVER_BIN")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    return shutil.which("nats-server")
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_port(port: int, timeout: float = 10) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
+    raise RuntimeError(f"port {port} tidak terbuka dalam {timeout}s")
+
+
+async def wait_for(pred: Callable[[], bool], timeout: float, interval: float = 0.2) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(interval)
+    return pred()
+
+
+class WorkerProc:
+    def __init__(self, proc: subprocess.Popen, log_path: Path) -> None:
+        self.proc = proc
+        self.log_path = log_path
+
+    @property
+    def log(self) -> str:
+        return self.log_path.read_text() if self.log_path.exists() else ""
+
+    def log_records(self) -> list[dict]:
+        return [json.loads(line) for line in self.log.splitlines() if line.strip()]
+
+    async def wait_ready(self, timeout: float = 20) -> bool:
+        return await wait_for(lambda: "worker siap" in self.log or self.proc.poll() is not None, timeout) \
+            and self.proc.poll() is None
+
+    def terminate(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+
+    async def wait_exit(self, timeout: float = 30) -> int:
+        return await asyncio.to_thread(self.proc.wait, timeout)
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(5)
+
+
+class Stack:
+    def __init__(self, workdir: Path, nats_bin: str) -> None:
+        self.workdir = workdir
+        self.nats_bin = nats_bin
+        self.nats_port = free_port()
+        self.llama_port = free_port()
+        self.metrics_port = free_port()
+        self.nats_url = f"nats://127.0.0.1:{self.nats_port}"
+        self._procs: list[subprocess.Popen] = []
+        self.workers: list[WorkerProc] = []
+
+    # --- infrastruktur -----------------------------------------------------
+    def start(self) -> None:
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self._spawn([self.nats_bin, "-js", "-sd", str(self.workdir / "jsdata"), "-a", "127.0.0.1",
+                     "-p", str(self.nats_port)], "nats.log")
+        self._spawn([sys.executable, "-I", str(HERE / "fake_llama.py"), str(self.llama_port)], "llama.log")
+        wait_port(self.nats_port)
+        wait_port(self.llama_port)
+
+    def _spawn(self, cmd: list[str], log_name: str, env: dict | None = None) -> subprocess.Popen:
+        with open(self.workdir / log_name, "w") as log:  # Popen menduplikasi fd-nya
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=self.workdir)
+        self._procs.append(proc)
+        return proc
+
+    def stop(self) -> None:
+        for w in self.workers:
+            w.terminate()
+        for p in reversed(self._procs):
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+        for p in self._procs:
+            try:
+                p.wait(15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(5)
+
+    # --- worker ------------------------------------------------------------
+    def worker_env(self, **overrides: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("NATS_", "LLM_", "TELEGRAM_"))}
+        env.update(
+            PYTHONPATH=os.pathsep.join(filter(None, [str(PROJECT_SRC), os.environ.get("PYTHONPATH")])),
+            WORKER_ID="e2e-worker",
+            NATS_URL=self.nats_url,
+            NATS_ENSURE_STREAM="true",
+            NATS_CREATE_STREAM_IF_MISSING="true",
+            NATS_ACK_WAIT="8",
+            NATS_MAX_DELIVER="5",
+            NATS_NAK_DELAY_BASE="0.5",
+            NATS_NAK_DELAY_MAX="2",
+            NATS_CONNECT_TIMEOUT="10",
+            MAX_PROCESSING_ATTEMPTS="3",
+            WORKER_CONCURRENCY="3",
+            LLM_MAX_CONCURRENCY="2",
+            LLM_BASE_URL=f"http://127.0.0.1:{self.llama_port}",
+            LLM_MAX_RETRIES="1",
+            LLM_BACKOFF_BASE="0.1",
+            LLM_BACKOFF_MAX="0.2",
+            LLM_HEALTH_INTERVAL="5",
+            JOB_TIMEOUT="60",
+            OUTPUT_MODE="both",
+            OUTPUT_DIR=str(self.results_dir),
+            TELEGRAM_BOT_TOKEN="1:fake",
+            TELEGRAM_CHAT_ID="42",
+            TELEGRAM_API_BASE=f"http://127.0.0.1:{self.llama_port}",
+            ALERT_FAILURE_THRESHOLD="3",
+            METRICS_PORT=str(self.metrics_port),
+            SHUTDOWN_TIMEOUT="20",
+            ALIVE_FILE=str(self.workdir / "alive"),
+            LOG_LEVEL="INFO",
+        )
+        env.update(overrides)
+        return env
+
+    def start_worker(self, name: str, **overrides: str) -> WorkerProc:
+        log_name = f"{name}.log"
+        proc = self._spawn([sys.executable, "-m", "ai_worker"], log_name, env=self.worker_env(**overrides))
+        w = WorkerProc(proc, self.workdir / log_name)
+        self.workers.append(w)
+        return w
+
+    # --- observasi ---------------------------------------------------------
+    @property
+    def results_dir(self) -> Path:
+        return self.workdir / "results"
+
+    def llama_stats(self) -> dict:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.llama_port}/stats", timeout=5) as r:
+            return json.load(r)
+
+    def llama_calls(self, prompt: str) -> int:
+        return self.llama_stats()["calls"].get(prompt, 0)
+
+    def metrics(self) -> str:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.metrics_port}/metrics", timeout=5) as r:
+            return r.read().decode()

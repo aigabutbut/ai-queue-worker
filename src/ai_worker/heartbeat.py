@@ -1,0 +1,47 @@
+"""Kirim `in_progress()` berkala agar JetStream tidak redeliver pesan yang masih diproses."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from typing import Protocol
+
+log = logging.getLogger(__name__)
+
+
+class SupportsInProgress(Protocol):
+    async def in_progress(self) -> None: ...
+
+
+class Heartbeat:
+    def __init__(self, msg: SupportsInProgress, interval: float) -> None:
+        self._msg = msg
+        self._interval = interval
+        self._task: asyncio.Task[None] | None = None
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            try:
+                await self._msg.in_progress()
+            except Exception as exc:  # koneksi putus sesaat — coba lagi di interval berikut
+                log.warning("heartbeat in_progress gagal", extra={"error": repr(exc)})
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run(), name="heartbeat")
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+    async def __aenter__(self) -> Heartbeat:
+        self.start()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.stop()

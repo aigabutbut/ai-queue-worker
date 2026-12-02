@@ -1,0 +1,30 @@
+"""Prometheus metrics (endpoint aktif jika METRICS_PORT > 0)."""
+
+from __future__ import annotations
+
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
+
+JOBS_PROCESSED = Counter(
+    "ai_worker_jobs_processed_total",
+    "Job selesai diproses per status akhir",
+    ["status"],  # completed | duplicate | dead_lettered | retried
+)
+JOBS_FAILED = Counter("ai_worker_jobs_failed_total", "Kegagalan job per alasan", ["reason"])
+LLM_LATENCY = Histogram(
+    "ai_worker_llm_latency_seconds",
+    "Durasi panggilan llama.cpp (termasuk retry)",
+    buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 240, 480),
+)
+QUEUE_WAIT = Histogram(
+    "ai_worker_queue_wait_seconds",
+    "Waktu menunggu slot inference (LLM semaphore)",
+    buckets=(0.01, 0.1, 0.5, 1, 5, 10, 30, 60, 120),
+)
+ACTIVE_JOBS = Gauge("ai_worker_active_jobs", "Job yang sedang ditangani worker")
+LLM_ACTIVE = Gauge("ai_worker_llm_active_requests", "Request inference yang sedang berjalan")
+LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukses")
+
+
+def start_metrics_server(port: int) -> None:
+    if port > 0:
+        start_http_server(port)

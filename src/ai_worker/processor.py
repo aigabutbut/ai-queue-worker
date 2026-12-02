@@ -1,0 +1,318 @@
+"""Siklus hidup satu pesan JetStream: validasi → idempotency → inference → hasil → ack/nak/term.
+
+Aturan:
+* ack hanya setelah hasil tersimpan durabel (KV `completed` + semua sink sukses).
+* DLQ: publish (tunggu PubAck) → KV `failed` → term. Publish gagal → nak, tidak pernah term.
+* Retry HTTP (llm_attempt) terjadi di dalam satu delivery; retry delivery (attempts di KV)
+  lewat nak(delay) dan dibatasi MAX_PROCESSING_ATTEMPTS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any, Protocol
+
+from . import metrics
+from .alerter import TelegramAlerter
+from .config import Settings
+from .dlq import DeadLetterPublisher
+from .errors import (
+    ClaimConflictError,
+    InvalidJobError,
+    JobTimeoutError,
+    LLMQueueTimeoutError,
+    PermanentJobError,
+    TransientLLMError,
+)
+from .heartbeat import Heartbeat
+from .llm_client import LLMResponse
+from .log import bind, unbind
+from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .sinks import ResultSink
+from .state import JobStateStore
+
+log = logging.getLogger(__name__)
+
+CANCEL_CLEANUP_TIMEOUT = 5.0
+
+
+class ChatBackend(Protocol):
+    async def chat(self, job: JobRequest) -> LLMResponse: ...
+
+
+class JsMsg(Protocol):
+    data: bytes
+    subject: str
+
+    @property
+    def metadata(self) -> Any: ...
+    async def ack(self) -> None: ...
+    async def nak(self, delay: float | None = None) -> None: ...
+    async def term(self) -> None: ...
+    async def in_progress(self) -> None: ...
+
+
+def _delivery_info(msg: JsMsg) -> tuple[int, int | None]:
+    try:
+        md = msg.metadata
+        return int(md.num_delivered), int(md.sequence.stream)
+    except Exception:
+        return 1, None
+
+
+class JobProcessor:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        store: JobStateStore,
+        llm: ChatBackend,
+        sink: ResultSink,
+        dlq: DeadLetterPublisher,
+        alerter: TelegramAlerter,
+        llm_semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
+        self._s = settings
+        self._store = store
+        self._llm = llm
+        self._sink = sink
+        self._dlq = dlq
+        self._alerter = alerter
+        self._llm_sem = llm_semaphore or asyncio.Semaphore(settings.llm_max_concurrency)
+        self._active_jobs: set[str] = set()
+
+    @property
+    def worker_id(self) -> str:
+        return self._s.worker_id
+
+    # ------------------------------------------------------------------ entry
+    async def handle(self, msg: JsMsg) -> None:
+        """Dipanggil segera setelah pesan diterima; heartbeat aktif sejak detik pertama."""
+        delivery_count, stream_seq = _delivery_info(msg)
+        token = bind(delivery_count=delivery_count, stream_seq=stream_seq)
+        metrics.ACTIVE_JOBS.inc()
+        ctx: dict[str, Any] = {"job_id": None, "claimed": False, "attempts": 0}
+        try:
+            async with Heartbeat(msg, self._s.heartbeat_interval):
+                await self._process(msg, delivery_count, stream_seq, ctx)
+        except asyncio.CancelledError:
+            log.warning("pemrosesan dibatalkan (shutdown), job dikembalikan ke antrean")
+            await self._on_cancel(msg, ctx)
+            raise
+        except Exception:
+            log.exception("error tak terduga, pesan di-nak")
+            await self._safe_nak(msg, self._s.nak_delay(max(1, ctx["attempts"])))
+        finally:
+            if ctx["job_id"]:
+                self._active_jobs.discard(ctx["job_id"])
+            metrics.ACTIVE_JOBS.dec()
+            unbind(token)
+
+    # ------------------------------------------------------------- pipeline
+    async def _process(self, msg: JsMsg, delivery_count: int, stream_seq: int | None,
+                       ctx: dict[str, Any]) -> None:
+        # 1. Validasi payload.
+        try:
+            job = parse_job(msg.data, max_bytes=self._s.max_payload_bytes,
+                            max_tokens_cap=self._s.llm_max_tokens_cap)
+        except InvalidJobError as exc:
+            log.warning("job tidak valid", extra={"error": str(exc)})
+            metrics.JOBS_FAILED.labels("invalid_job").inc()
+            await self._dead_letter(msg, None, "invalid_job", str(exc), 0, delivery_count, stream_seq)
+            return
+
+        bind(job_id=job.job_id)
+        if job.job_id in self._active_jobs:
+            # Duplikat job_id sedang dikerjakan di worker ini.
+            log.info("job_id yang sama sedang diproses, ditunda")
+            await msg.nak(delay=self._s.nats_nak_delay_base)
+            return
+        ctx["job_id"] = job.job_id
+        self._active_jobs.add(job.job_id)
+
+        # 2. Idempotency.
+        state, revision = await self._store.get(job.job_id)
+        if state is not None:
+            if state.status == JobStatus.COMPLETED:
+                await self._replay_completed(job, state)
+                await msg.ack()
+                metrics.JOBS_PROCESSED.labels("duplicate").inc()
+                return
+            if state.status == JobStatus.FAILED:
+                log.info("job sudah gagal permanen sebelumnya, ack tanpa proses")
+                await msg.ack()
+                metrics.JOBS_PROCESSED.labels("duplicate").inc()
+                return
+            if state.lease_active() and state.worker_id != self.worker_id:
+                log.info("job sedang diklaim worker lain", extra={"owner": state.worker_id})
+                await msg.nak(delay=self._s.nak_delay(1))
+                return
+
+        attempts = (state.attempts if state else 0) + 1
+        claim = JobState(
+            status=JobStatus.PROCESSING,
+            worker_id=self.worker_id,
+            attempts=attempts,
+            lease_until=time.time() + self._s.lease_seconds,
+        )
+        try:
+            revision = await self._store.claim(job.job_id, claim, revision)
+        except ClaimConflictError:
+            log.info("klaim job kalah (CAS), ditunda")
+            await msg.nak(delay=self._s.nak_delay(1))
+            return
+        ctx.update(claimed=True, attempts=attempts)
+        bind(attempt=attempts)
+        log.info("job diklaim, mulai diproses")
+
+        # 3. Inference.
+        started = time.monotonic()
+        try:
+            response = await self._run_inference(job)
+        except LLMQueueTimeoutError as exc:
+            # Bukan kegagalan job: kapasitas GPU penuh. Attempt tidak dihitung.
+            log.warning("slot inference penuh, job ditunda", extra={"error": str(exc)})
+            await self._release(job.job_id, attempts - 1, str(exc))
+            await msg.nak(delay=self._s.nak_delay(1))
+            return
+        except PermanentJobError as exc:
+            log.error("job gagal permanen", extra={"error": str(exc)})
+            metrics.JOBS_FAILED.labels("permanent").inc()
+            self._alerter.record_failure(job.job_id, "permanent")
+            await self._dead_letter(msg, job, "permanent_failure", str(exc), attempts, delivery_count,
+                                    stream_seq)
+            return
+        except (TransientLLMError, JobTimeoutError) as exc:
+            reason = "timeout" if isinstance(exc, JobTimeoutError) else "llm_unavailable"
+            metrics.JOBS_FAILED.labels(reason).inc()
+            self._alerter.record_failure(job.job_id, reason)
+            exhausted = attempts >= self._s.max_processing_attempts or delivery_count >= self._s.nats_max_deliver
+            if exhausted:
+                log.error("percobaan habis, job ke DLQ", extra={"error": str(exc)})
+                await self._dead_letter(msg, job, f"retries_exhausted:{reason}", str(exc), attempts,
+                                        delivery_count, stream_seq)
+            else:
+                delay = self._s.nak_delay(attempts)
+                log.warning("job gagal sementara, nak", extra={"error": str(exc), "retry_in_s": delay})
+                await self._release(job.job_id, attempts, str(exc))
+                await msg.nak(delay=delay)
+                metrics.JOBS_PROCESSED.labels("retried").inc()
+            return
+
+        # 4. Hasil durabel → ack.
+        result = JobResult(
+            job_id=job.job_id,
+            output=response.content,
+            model=response.model,
+            finish_reason=response.finish_reason,
+            usage=response.usage,
+            attempt=attempts,
+            llm_attempts=response.attempts,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            worker_id=self.worker_id,
+            metadata=job.metadata,
+        )
+        await self._store.put(job.job_id, self._completed_state(result, attempts))
+        await self._sink.deliver(result)
+        await msg.ack()
+        metrics.JOBS_PROCESSED.labels("completed").inc()
+        self._alerter.record_success()
+        log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
+
+    async def _run_inference(self, job: JobRequest) -> LLMResponse:
+        queued = time.monotonic()
+        try:
+            async with asyncio.timeout(self._s.llm_queue_timeout):
+                await self._llm_sem.acquire()
+        except TimeoutError as exc:
+            raise LLMQueueTimeoutError(f"menunggu slot inference > {self._s.llm_queue_timeout}s") from exc
+        metrics.QUEUE_WAIT.observe(time.monotonic() - queued)
+        metrics.LLM_ACTIVE.inc()
+        started = time.monotonic()
+        try:
+            try:
+                async with asyncio.timeout(self._s.job_timeout):
+                    return await self._llm.chat(job)
+            except TimeoutError as exc:
+                raise JobTimeoutError(f"inference melebihi JOB_TIMEOUT {self._s.job_timeout}s") from exc
+        finally:
+            metrics.LLM_LATENCY.observe(time.monotonic() - started)
+            metrics.LLM_ACTIVE.dec()
+            self._llm_sem.release()
+
+    # -------------------------------------------------------------- helpers
+    def _completed_state(self, result: JobResult, attempts: int) -> JobState:
+        state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
+                         result=result, result_stored=True)
+        if len(state.model_dump_json()) > self._s.kv_max_result_bytes:
+            log.warning("hasil terlalu besar untuk KV, hanya status yang disimpan")
+            state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
+                             result_stored=False)
+        return state
+
+    async def _replay_completed(self, job: JobRequest, state: JobState) -> None:
+        if state.result_stored and state.result is not None:
+            log.info("job sudah selesai, kirim ulang hasil tersimpan (tanpa inference)")
+            await self._sink.deliver(state.result)
+        else:
+            log.warning("job sudah selesai tetapi hasil tidak tersimpan di KV, ack saja")
+
+    async def _release(self, job_id: str, attempts: int, error: str) -> None:
+        """Lepas lease agar redelivery (worker mana pun) bisa langsung mengklaim."""
+        try:
+            await self._store.put(job_id, JobState(status=JobStatus.RETRY_WAIT, worker_id=self.worker_id,
+                                                   attempts=max(0, attempts), error=error[:1000]))
+        except Exception as exc:  # lease akan kedaluwarsa sendiri
+            log.warning("gagal melepas lease KV", extra={"error": repr(exc)})
+
+    async def _dead_letter(self, msg: JsMsg, job: JobRequest | None, reason: str, error: str,
+                           attempts: int, delivery_count: int, stream_seq: int | None) -> None:
+        letter = DeadLetter(
+            job_id=job.job_id if job else None,
+            reason=reason,
+            error=error[:2000],
+            attempts=attempts,
+            delivery_count=delivery_count,
+            worker_id=self.worker_id,
+            original_subject=msg.subject,
+            stream_sequence=stream_seq,
+            original_payload=msg.data[: self._s.max_payload_bytes].decode("utf-8", errors="replace"),
+        )
+        try:
+            await self._dlq.publish(letter)
+        except Exception as exc:
+            log.error("publish DLQ gagal, pesan TIDAK di-term", extra={"error": repr(exc)})
+            self._alerter.notify("dlq_publish_failed", f"❗ Publish DLQ gagal untuk job={letter.job_id}: {exc!r}")
+            await msg.nak(delay=self._s.nak_delay(max(1, attempts)))
+            return
+        if job is not None:
+            try:
+                await self._store.put(job.job_id, JobState(status=JobStatus.FAILED, worker_id=self.worker_id,
+                                                           attempts=attempts, error=f"{reason}: {error}"[:1000]))
+            except Exception as exc:  # DLQ sudah aman; status KV hanya optimisasi
+                log.warning("gagal menulis status failed ke KV", extra={"error": repr(exc)})
+        await msg.term()
+        metrics.JOBS_PROCESSED.labels("dead_lettered").inc()
+        log.warning("job dipindahkan ke DLQ", extra={"reason": reason})
+
+    async def _on_cancel(self, msg: JsMsg, ctx: dict[str, Any]) -> None:
+        async def cleanup() -> None:
+            if ctx["claimed"] and ctx["job_id"]:
+                # Attempt tidak dihitung: dibatalkan karena shutdown, bukan karena gagal.
+                await self._release(ctx["job_id"], ctx["attempts"] - 1, "dibatalkan saat shutdown")
+            await self._safe_nak(msg, None)
+
+        try:
+            await asyncio.wait_for(cleanup(), CANCEL_CLEANUP_TIMEOUT)
+        except Exception as exc:
+            log.warning("cleanup saat cancel gagal; pesan akan redeliver setelah ack_wait",
+                        extra={"error": repr(exc)})
+
+    @staticmethod
+    async def _safe_nak(msg: JsMsg, delay: float | None) -> None:
+        try:
+            await msg.nak(delay=delay)
+        except Exception as exc:
+            log.warning("nak gagal; pesan akan redeliver setelah ack_wait", extra={"error": repr(exc)})
