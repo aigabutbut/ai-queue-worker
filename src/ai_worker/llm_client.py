@@ -71,6 +71,8 @@ class LlamaClient:
     async def _call_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             resp = await self._client.post("/v1/chat/completions", json=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise TransientLLMError(f"llama.cpp tidak bisa dihubungi: {exc!r}", unavailable=True) from exc
         except httpx.TimeoutException as exc:
             raise TransientLLMError(f"timeout ke llama.cpp: {type(exc).__name__}") from exc
         except httpx.TransportError as exc:
@@ -78,7 +80,8 @@ class LlamaClient:
 
         if resp.status_code in RETRYABLE_STATUS:
             raise TransientLLMError(
-                f"llama.cpp HTTP {resp.status_code}: {resp.text[:200]}", retry_after=_retry_after(resp)
+                f"llama.cpp HTTP {resp.status_code}: {resp.text[:200]}", retry_after=_retry_after(resp),
+                unavailable=resp.status_code == 503,  # llama-server: model sedang dimuat
             )
         if resp.status_code >= 400:
             raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}")

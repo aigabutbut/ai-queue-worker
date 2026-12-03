@@ -108,3 +108,25 @@ async def test_connect_aborts_on_stop_signal():
     with pytest.raises(StartupError, match="shutdown diminta"):
         await asyncio.wait_for(w._connect(), 5)
     await w._shutdown()
+
+
+async def test_fetch_paused_while_llm_down(tmp_path):
+    s = make_settings(worker_concurrency=2, nats_fetch_timeout=0.05, alive_file=str(tmp_path / "alive"))
+    w = Worker(s)
+    w._sub = FakeSub(2)
+    w.processor = SlowProcessor()
+    w.gate.mark_down("tes")
+    loop_task = asyncio.create_task(w._consume_loop())
+    await asyncio.sleep(0.5)
+    assert w._sub.batches == []  # tidak ada fetch saat llama.cpp turun
+    assert (tmp_path / "alive").exists()  # healthcheck container tetap hidup
+    w.gate.mark_up()
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if w.processor.done == 2:
+            break
+    w.stop_event.set()
+    await loop_task
+    assert w.processor.done == 2
+    await w.llm.aclose()
+    await w.alerter.aclose()

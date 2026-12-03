@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     nats_ensure_stream: bool = False
     nats_create_stream_if_missing: bool = False
     nats_ack_wait: float = Field(default=60.0, ge=5)
-    nats_max_deliver: int = Field(default=5, ge=2)
+    nats_max_deliver: int = Field(default=10, ge=2)
     nats_max_ack_pending: int | None = Field(default=None, ge=1)
     nats_connect_timeout: float = Field(default=60.0, gt=0)
     nats_fetch_timeout: float = Field(default=2.0, gt=0, le=30)
@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     llm_default_max_tokens: int = Field(default=1024, ge=1)
     llm_health_interval: float = Field(default=30.0, ge=1)
     llm_health_fail_threshold: int = Field(default=3, ge=1)
+    llm_unavailable_nak_delay: float = Field(default=10.0, ge=0)
+    llm_down_poll_interval: float = Field(default=2.0, gt=0)
 
     # --- output ------------------------------------------------------------
     output_mode: OutputMode = OutputMode.BOTH

@@ -66,6 +66,7 @@ stream_sequence, original_payload, failed_at`.
 | Kondisi | Tindakan |
 |---|---|
 | HTTP 408/425/429/5xx, timeout/koneksi | Retry HTTP dengan exponential backoff + jitter (maks `LLM_MAX_RETRIES`, menghormati `Retry-After`) |
+| Koneksi ditolak / HTTP 503 (model dimuat) setelah retry | Gerbang LLM ditutup, job ditunda tanpa dihitung percobaan, fetch dijeda sampai `/health` 200 |
 | HTTP 4xx lainnya dari llama.cpp | Gagal permanen → DLQ |
 | Payload/schema tidak valid | DLQ |
 | Retry HTTP habis atau `JOB_TIMEOUT` terlampaui | `nak(delay)` dengan backoff (`NATS_NAK_DELAY_BASE`·2ⁿ, maks `NATS_NAK_DELAY_MAX`) |
@@ -73,6 +74,11 @@ stream_sequence, original_payload, failed_at`.
 | Slot inference penuh > `LLM_QUEUE_TIMEOUT` | `nak` — tidak dihitung sebagai percobaan |
 | Sink gagal setelah hasil tersimpan di KV | `nak` → redelivery mengirim ulang hasil dari KV **tanpa inference** |
 
+- **llama.cpp mati / memuat model** (koneksi ditolak atau HTTP 503): bukan kesalahan job. Worker menutup
+  "gerbang" LLM — berhenti mengambil pesan baru (tetap aman di stream), job yang sudah dipegang menunggu
+  hingga `LLM_QUEUE_TIMEOUT`, lalu di-`nak(LLM_UNAVAILABLE_NAK_DELAY)` **tanpa** menghitung percobaan.
+  Health check `/health` dicek tiap `LLM_DOWN_POLL_INTERVAL` detik selama turun dan membuka gerbang
+  begitu 200. Batas akhirnya `NATS_MAX_DELIVER` (default 10) delivery per pesan.
 - Dua lapis retry terpisah: `llm_attempt` (HTTP, di dalam satu delivery) dan `attempt` (pemrosesan,
   dihitung di KV, lewat redelivery JetStream). `MAX_PROCESSING_ATTEMPTS < NATS_MAX_DELIVER` divalidasi
   saat start.

@@ -26,6 +26,7 @@ from .errors import (
     PermanentJobError,
     TransientLLMError,
 )
+from .gate import LLMGate
 from .heartbeat import Heartbeat
 from .llm_client import LLMResponse
 from .log import bind, unbind
@@ -73,6 +74,7 @@ class JobProcessor:
         dlq: DeadLetterPublisher,
         alerter: TelegramAlerter | MultiAlerter,
         llm_semaphore: asyncio.Semaphore | None = None,
+        gate: LLMGate | None = None,
     ) -> None:
         self._s = settings
         self._store = store
@@ -81,6 +83,7 @@ class JobProcessor:
         self._dlq = dlq
         self._alerter = alerter
         self._llm_sem = llm_semaphore or asyncio.Semaphore(settings.llm_max_concurrency)
+        self.gate = gate or LLMGate()
         self._active_jobs: set[str] = set()
 
     @property
@@ -185,6 +188,16 @@ class JobProcessor:
                                     stream_seq)
             return
         except (TransientLLMError, JobTimeoutError) as exc:
+            if (isinstance(exc, TransientLLMError) and exc.unavailable
+                    and delivery_count < self._s.nats_max_deliver):
+                # llama.cpp mati / memuat model: bukan kesalahan job → tunda tanpa menghitung percobaan.
+                self.gate.mark_down(str(exc))
+                log.warning("llama.cpp tidak tersedia, job ditunda (tidak dihitung sebagai percobaan)",
+                            extra={"error": str(exc)})
+                await self._release(job.job_id, attempts - 1, str(exc))
+                await msg.nak(delay=self._s.llm_unavailable_nak_delay)
+                metrics.JOBS_PROCESSED.labels("deferred").inc()
+                return
             reason = "timeout" if isinstance(exc, JobTimeoutError) else "llm_unavailable"
             metrics.JOBS_FAILED.labels(reason).inc()
             self._alerter.record_failure(job.job_id, reason)
@@ -223,6 +236,8 @@ class JobProcessor:
 
     async def _run_inference(self, job: JobRequest) -> LLMResponse:
         queued = time.monotonic()
+        if not await self.gate.wait_available(self._s.llm_queue_timeout):
+            raise LLMQueueTimeoutError(f"llama.cpp tidak tersedia > {self._s.llm_queue_timeout}s")
         try:
             async with asyncio.timeout(self._s.llm_queue_timeout):
                 await self._llm_sem.acquire()

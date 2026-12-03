@@ -74,3 +74,16 @@ async def test_health_check():
     llm, _ = client_with(lambda r, n: httpx.Response(200 if n == 1 else 503))
     assert await llm.health_check() is True
     assert await llm.health_check() is False
+
+
+@pytest.mark.parametrize("handler,unavailable", [
+    (lambda r, n: (_ for _ in ()).throw(httpx.ConnectError("refused", request=r)), True),
+    (lambda r, n: httpx.Response(503, json={"error": "Loading model"}), True),
+    (lambda r, n: httpx.Response(500), False),
+    (lambda r, n: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=r)), False),
+])
+async def test_unavailable_classification(handler, unavailable):
+    llm, _ = client_with(handler, llm_max_retries=0)
+    with pytest.raises(TransientLLMError) as ei:
+        await llm.chat(a_job())
+    assert ei.value.unavailable is unavailable

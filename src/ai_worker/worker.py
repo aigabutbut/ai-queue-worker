@@ -20,6 +20,7 @@ from .alerter import GatusReporter, build_alerter
 from .config import Settings
 from .dlq import DeadLetterPublisher
 from .errors import StartupError
+from .gate import LLMGate
 from .llm_client import LlamaClient
 from .processor import JobProcessor
 from .sinks import build_sink
@@ -54,6 +55,7 @@ class Worker:
         self._aux_tasks: list[asyncio.Task[None]] = []
         self.llm = LlamaClient(settings)
         self.alerter = build_alerter(settings)
+        self.gate = LLMGate()
         self.processor: JobProcessor | None = None
 
     # ------------------------------------------------------------- lifecycle
@@ -73,6 +75,7 @@ class Worker:
                 sink=build_sink(self.s, self.js),
                 dlq=DeadLetterPublisher(self.js, self.s.nats_dlq_subject, self.s.nats_publish_timeout),
                 alerter=self.alerter,
+                gate=self.gate,
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
             for reporter in self.alerter.alerters:
@@ -249,6 +252,10 @@ class Worker:
         error_streak = 0
         while not self.stop_event.is_set():
             self._touch_alive()
+            if not self.gate.available:
+                # llama.cpp tidak tersedia: jangan ambil pesan baru (tetap aman di stream).
+                await self.gate.wait_available(1.0)
+                continue
             free = self.s.worker_concurrency - len(self._inflight)
             if free <= 0:
                 # Backpressure: jangan ambil pesan baru sampai ada slot kosong.
@@ -278,12 +285,15 @@ class Worker:
     async def _health_loop(self) -> None:
         while not self.stop_event.is_set():
             healthy = await self.llm.health_check()
-            metrics.LLM_UP.set(1 if healthy else 0)
-            if not healthy:
-                log.warning("health check llama.cpp gagal")
+            if healthy:
+                self.gate.mark_up()
+            else:
+                self.gate.mark_down("health check /health gagal")
             self.alerter.record_llm_health(healthy)
+            # Saat llama.cpp turun, cek lebih sering agar pemrosesan cepat dilanjutkan.
+            interval = self.s.llm_health_interval if healthy else self.s.llm_down_poll_interval
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.stop_event.wait(), self.s.llm_health_interval)
+                await asyncio.wait_for(self.stop_event.wait(), interval)
 
     def _touch_alive(self) -> None:
         try:

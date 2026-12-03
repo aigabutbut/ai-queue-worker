@@ -1,10 +1,12 @@
 """Fake llama.cpp (`/v1/chat/completions`, `/health`) + fake Telegram Bot API untuk uji E2E.
 
 Perilaku dikendalikan isi prompt (pesan terakhir):
-  FAIL503        -> selalu HTTP 503
+  FAIL500        -> selalu HTTP 500 (kegagalan yang dihitung sebagai percobaan)
+  FAIL503        -> selalu HTTP 503 (llama.cpp dianggap tidak tersedia → job ditunda)
   SLOW:<n>       -> tidur n detik lalu sukses
   SLOWONCE:<n>   -> panggilan pertama tidur n detik, berikutnya cepat
   lainnya        -> sukses, output "echo:<prompt>"
+`POST /admin/down` / `POST /admin/up` menirukan llama.cpp mati / memuat model (semua request → 503).
 
 `GET /stats` mengembalikan jumlah panggilan per prompt, teks alert Telegram, dan push Gatus yang diterima.
 Jalankan: python fake_llama.py <port>
@@ -23,6 +25,7 @@ from urllib.parse import parse_qsl, urlsplit
 calls: Counter[str] = Counter()
 telegram: list[str] = []
 gatus: list[dict] = []
+down = threading.Event()  # set = tirukan llama.cpp mati / memuat model (HTTP 503)
 lock = threading.Lock()
 
 
@@ -43,6 +46,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
+            if down.is_set():
+                return self._send(503, {"error": {"code": 503, "message": "Loading model"}})
             return self._send(200, {"status": "ok"})
         if self.path == "/stats":
             with lock:
@@ -56,16 +61,23 @@ class Handler(BaseHTTPRequestHandler):
                 gatus.append({"path": url.path, "query": dict(parse_qsl(url.query)),
                               "auth": self.headers.get("Authorization")})
             return self._send(200, {})
+        if self.path in ("/admin/down", "/admin/up"):
+            (down.set if self.path == "/admin/down" else down.clear)()
+            return self._send(200, {"down": down.is_set()})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.startswith("/bot"):
             with lock:
                 telegram.append(body["text"])
             return self._send(200, {"ok": True})
 
+        if down.is_set():
+            return self._send(503, {"error": {"code": 503, "message": "Loading model"}})
         prompt = body["messages"][-1]["content"]
         with lock:
             calls[prompt] += 1
             n = calls[prompt]
+        if prompt.startswith("FAIL500"):
+            return self._send(500, {"error": "internal"})
         if prompt.startswith("FAIL503"):
             return self._send(503, {"error": "loading model"})
         if prompt.startswith("SLOW:"):

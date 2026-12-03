@@ -144,6 +144,8 @@ class Stack:
             LLM_BACKOFF_BASE="0.1",
             LLM_BACKOFF_MAX="0.2",
             LLM_HEALTH_INTERVAL="5",
+            LLM_DOWN_POLL_INTERVAL="0.5",
+            LLM_UNAVAILABLE_NAK_DELAY="1",
             JOB_TIMEOUT="60",
             OUTPUT_MODE="both",
             OUTPUT_DIR=str(self.results_dir),
@@ -198,6 +200,10 @@ class Stack:
     def llama_stats(self) -> dict:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.llama_port}/stats", timeout=5) as r:
             return json.load(r)
+
+    def llama_admin(self, action: str) -> None:
+        req = urllib.request.Request(f"http://127.0.0.1:{self.llama_port}/admin/{action}", method="POST", data=b"")
+        urllib.request.urlopen(req, timeout=5).close()
 
     def llama_calls(self, prompt: str) -> int:
         return self.llama_stats()["calls"].get(prompt, 0)

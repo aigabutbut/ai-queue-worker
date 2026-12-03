@@ -217,3 +217,55 @@ async def test_queued_state_from_gateway_is_claimed(make_harness):
     assert msg.final == "ack"
     st = await state_of(h)
     assert st.status == JobStatus.COMPLETED and st.attempts == 1
+
+
+async def test_llm_unavailable_defers_without_counting_attempt(make_harness, settings):
+    h = make_harness(TransientLLMError("refused", unavailable=True))
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.actions == [("nak", settings.llm_unavailable_nak_delay)]
+    st = await state_of(h)
+    assert st.status == JobStatus.RETRY_WAIT and st.attempts == 0
+    assert not h.processor.gate.available
+    assert h.alerter.consecutive_failures == 0  # pemadaman llama bukan kegagalan job
+    assert not h.js.on(settings.nats_dlq_subject)
+
+
+async def test_many_outage_deliveries_never_dead_letter_early(make_harness, settings):
+    outages = [TransientLLMError("503 loading", unavailable=True)] * 6
+    h = make_harness(*outages, ok_response("pulih"))
+    for n in range(1, 8):
+        h.processor.gate.mark_up()  # health check di worker yang membuka gerbang
+        msg = FakeMsg(job(), num_delivered=n)
+        await h.processor.handle(msg)
+    assert msg.final == "ack"
+    assert (await state_of(h)).result.attempt == 1
+
+
+async def test_unavailable_on_last_delivery_still_dead_letters(make_harness, settings):
+    h = make_harness(TransientLLMError("refused", unavailable=True))
+    msg = FakeMsg(job(), num_delivered=settings.nats_max_deliver)
+    await h.processor.handle(msg)
+    assert msg.final == "term"
+
+
+async def test_job_waits_for_gate_then_runs(make_harness):
+    h = make_harness(ok_response("setelah gerbang"))
+    h.processor.gate.mark_down("tes")
+    msg = FakeMsg(job())
+    task = asyncio.create_task(h.processor.handle(msg))
+    await asyncio.sleep(0.3)
+    assert h.llm.calls == 0 and not msg.actions
+    h.processor.gate.mark_up()
+    await task
+    assert msg.final == "ack" and h.llm.calls == 1
+
+
+async def test_gate_closed_past_queue_timeout_naks_without_attempt(make_harness, tmp_path):
+    s = make_settings(output_dir=str(tmp_path), llm_queue_timeout=0.1)
+    h = make_harness(settings_obj=s)
+    h.processor.gate.mark_down("tes")
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "nak" and h.llm.calls == 0
+    assert (await state_of(h)).attempts == 0

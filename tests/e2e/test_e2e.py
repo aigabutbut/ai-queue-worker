@@ -110,14 +110,14 @@ async def test_invalid_payload_goes_to_dlq(bus: Bus) -> None:
 
 
 async def test_persistent_failure_dead_letters_after_max_attempts(stack: Stack, bus: Bus) -> None:
-    await bus.publish({"job_id": "e2e-fail", "prompt": "FAIL503"})
+    await bus.publish({"job_id": "e2e-fail", "prompt": "FAIL500"})
 
     assert await wait_for(lambda: bus.dlq_for("e2e-fail"), 30)
     letter = bus.dlq_for("e2e-fail")[0]
     assert letter["reason"] == "retries_exhausted:llm_unavailable"
     assert letter["attempts"] == 3
     # 3 percobaan pemrosesan × (1 call + 1 retry HTTP)
-    assert stack.llama_calls("FAIL503") == 6
+    assert stack.llama_calls("FAIL500") == 6
     assert (await bus.kv_state("e2e-fail"))["status"] == "failed"
     assert await wait_for(
         lambda: any("kegagalan job beruntun" in t for t in stack.llama_stats()["telegram"]), 5
@@ -147,6 +147,23 @@ async def test_prometheus_metrics(stack: Stack, bus: Bus) -> None:
     assert 'ai_worker_jobs_processed_total{status="completed"}' in body
     assert 'ai_worker_jobs_processed_total{status="dead_lettered"}' in body
     assert "ai_worker_llm_up 1.0" in body
+
+
+async def test_llm_outage_jobs_wait_instead_of_dead_lettering(stack: Stack, bus: Bus) -> None:
+    # llama.cpp "mati" lebih lama dari total retry: dulu job masuk DLQ, sekarang ditunda.
+    stack.llama_admin("down")
+    try:
+        await bus.publish({"job_id": "e2e-outage", "prompt": "saat llama mati"})
+        await asyncio.sleep(15)
+        state = await bus.kv_state("e2e-outage")
+        assert state["status"] in ("retry_wait", "processing") and state["attempts"] <= 1, state
+        assert not bus.dlq_for("e2e-outage")
+    finally:
+        stack.llama_admin("up")
+    assert await wait_for(lambda: bus.completed_for("e2e-outage"), 20)
+    final = await bus.kv_state("e2e-outage")
+    assert final["status"] == "completed" and final["result"]["attempt"] == 1
+    assert stack.llama_calls("saat llama mati") == 1  # tidak pernah terkirim ke llama saat 503
 
 
 async def test_logs_are_structured_json(worker: WorkerProc) -> None:

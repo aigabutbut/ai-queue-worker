@@ -22,9 +22,11 @@ class PermanentJobError(WorkerError):
 class TransientLLMError(WorkerError):
     """Kegagalan sementara (timeout, koneksi, 5xx, 429) — boleh di-retry."""
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+    def __init__(self, message: str, *, retry_after: float | None = None, unavailable: bool = False) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        # True = llama.cpp tidak bisa dihubungi / sedang memuat model (bukan kesalahan job).
+        self.unavailable = unavailable
 
 
 class JobTimeoutError(WorkerError):
