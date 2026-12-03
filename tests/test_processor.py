@@ -269,3 +269,59 @@ async def test_gate_closed_past_queue_timeout_naks_without_attempt(make_harness,
     await h.processor.handle(msg)
     assert msg.final == "nak" and h.llm.calls == 0
     assert (await state_of(h)).attempts == 0
+
+
+def _slow_settings(tmp_path, **kw):
+    return make_settings(output_dir=str(tmp_path), job_timeout=0.05, **kw)
+
+
+async def _slow():
+    await asyncio.sleep(5)
+
+
+async def test_job_timeout_is_retried_only_once(make_harness, settings, tmp_path):
+    h = make_harness(_slow, _slow, settings_obj=_slow_settings(tmp_path))
+    first = FakeMsg(job(), num_delivered=1)
+    await h.processor.handle(first)
+    assert first.final == "nak"
+    st = await state_of(h)
+    assert st.status == JobStatus.RETRY_WAIT and st.attempts == 1 and st.timeouts == 1
+
+    second = FakeMsg(job(), num_delivered=2)
+    await h.processor.handle(second)
+    assert second.final == "term" and h.llm.calls == 2  # bukan 3: GPU tidak dibakar lagi
+    letter = h.js.on(settings.nats_dlq_subject)[0]
+    assert letter["reason"] == "retries_exhausted:timeout" and letter["attempts"] == 2
+    assert "timeout ke-2" in letter["error"] and "max_tokens" in letter["error"]
+    assert (await state_of(h)).status == JobStatus.FAILED
+
+
+async def test_job_timeout_without_retry_goes_straight_to_dlq(make_harness, settings, tmp_path):
+    h = make_harness(_slow, settings_obj=_slow_settings(tmp_path, job_timeout_max_retries=0))
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "term"
+    assert h.js.on(settings.nats_dlq_subject)[0]["reason"] == "retries_exhausted:timeout"
+
+
+async def test_job_timeout_while_llama_down_is_deferred_not_counted(make_harness, settings, tmp_path):
+    h = make_harness(_slow, _slow, settings_obj=_slow_settings(tmp_path))
+    h.llm.healthy = False  # llama.cpp restart / memuat model saat job berjalan
+    for n in (1, 2):
+        msg = FakeMsg(job(), num_delivered=n)
+        await h.processor.handle(msg)
+        assert msg.actions == [("nak", h.processor._s.llm_unavailable_nak_delay)]
+        h.processor.gate.mark_up()
+    st = await state_of(h)
+    assert st.attempts == 0 and st.timeouts == 0
+    assert h.js.on(settings.nats_dlq_subject) == []
+
+
+async def test_transient_failures_do_not_consume_timeout_budget(make_harness, settings, tmp_path):
+    h = make_harness(TransientLLMError("500"), _slow, settings_obj=_slow_settings(tmp_path))
+    for n in (1, 2):
+        msg = FakeMsg(job(), num_delivered=n)
+        await h.processor.handle(msg)
+        assert msg.final == "nak"
+    st = await state_of(h)
+    assert st.attempts == 2 and st.timeouts == 1

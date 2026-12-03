@@ -130,6 +130,7 @@ class JobState(BaseModel):
     status: JobStatus
     worker_id: str
     attempts: int = 0
+    timeouts: int = 0  # berapa kali inference job ini melebihi JOB_TIMEOUT
     lease_until: float = 0.0  # epoch detik; hanya bermakna saat PROCESSING
     updated_at: datetime = Field(default_factory=utcnow)
     error: str | None = None

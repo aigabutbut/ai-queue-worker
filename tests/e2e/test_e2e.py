@@ -140,6 +140,20 @@ async def test_persistent_failure_dead_letters_after_max_attempts(stack: Stack, 
     assert push["auth"] == "Bearer gatus-e2e"
 
 
+async def test_job_timeout_is_retried_once_then_dead_lettered(stack: Stack, bus: Bus) -> None:
+    # 25 detik > JOB_TIMEOUT 20 detik, sementara llama.cpp sehat: timeout nyata, bukan llama down.
+    await bus.publish({"job_id": "e2e-timeout", "prompt": "SLOW:25"})
+
+    assert await wait_for(lambda: bus.dlq_for("e2e-timeout"), 60)
+    letter = bus.dlq_for("e2e-timeout")[0]
+    assert letter["reason"] == "retries_exhausted:timeout" and letter["attempts"] == 2
+    assert "timeout ke-2" in letter["error"]
+    assert stack.llama_calls("SLOW:25") == 2  # 1 percobaan + 1 retry, bukan MAX_PROCESSING_ATTEMPTS
+    state = await bus.kv_state("e2e-timeout")
+    assert state["status"] == "failed"
+    assert not bus.completed_for("e2e-timeout")
+
+
 async def test_long_job_kept_alive_by_heartbeat(stack: Stack, bus: Bus) -> None:
     # 12 detik > NATS_ACK_WAIT 8 detik: tanpa heartbeat JetStream akan redeliver.
     await bus.publish({"job_id": "e2e-slow", "prompt": "SLOW:12"})

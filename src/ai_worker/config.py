@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     llm_read_timeout: float = Field(default=240.0, gt=0)
     llm_queue_timeout: float = Field(default=120.0, gt=0)
     job_timeout: float = Field(default=300.0, gt=0)
+    # Berapa kali job yang melebihi JOB_TIMEOUT boleh diulang sebelum DLQ (GPU tidak terbuang berulang).
+    job_timeout_max_retries: int = Field(default=1, ge=0)
     llm_max_retries: int = Field(default=3, ge=0, le=10)
     llm_backoff_base: float = Field(default=1.0, ge=0)
     llm_backoff_max: float = Field(default=30.0, ge=0)

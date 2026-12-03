@@ -134,6 +134,10 @@ class FakeLLM:
     def __init__(self, *behaviours: Any) -> None:
         self.behaviours = list(behaviours)
         self.calls = 0
+        self.healthy = True
+
+    async def health_check(self) -> bool:
+        return self.healthy
 
     async def chat(self, job) -> LLMResponse:
         self.calls += 1

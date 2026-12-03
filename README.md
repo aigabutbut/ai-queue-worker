@@ -70,7 +70,9 @@ stream_sequence, original_payload, failed_at`.
 | HTTP 4xx lainnya dari llama.cpp | Gagal permanen → DLQ |
 | Jawaban kosong karena `max_tokens` habis (`finish_reason=length`, biasanya untuk reasoning) | Gagal permanen → DLQ dengan saran menaikkan `max_tokens` |
 | Payload/schema tidak valid | DLQ |
-| Retry HTTP habis atau `JOB_TIMEOUT` terlampaui | `nak(delay)` dengan backoff (`NATS_NAK_DELAY_BASE`·2ⁿ, maks `NATS_NAK_DELAY_MAX`) |
+| Retry HTTP habis | `nak(delay)` dengan backoff (`NATS_NAK_DELAY_BASE`·2ⁿ, maks `NATS_NAK_DELAY_MAX`) |
+| `JOB_TIMEOUT` terlampaui dan `/health` llama.cpp tetap 200 | Diulang maks `JOB_TIMEOUT_MAX_RETRIES` kali (default 1), lalu DLQ `retries_exhausted:timeout` dengan saran mengurangi `max_tokens` / menaikkan `JOB_TIMEOUT` |
+| `JOB_TIMEOUT` terlampaui saat llama.cpp down / memuat ulang model | Diperlakukan seperti llama.cpp mati: ditunda, **tidak** dihitung percobaan maupun timeout |
 | Percobaan ke-`MAX_PROCESSING_ATTEMPTS` gagal, atau delivery terakhir JetStream | DLQ |
 | Slot inference penuh > `LLM_QUEUE_TIMEOUT` | `nak` — tidak dihitung sebagai percobaan |
 | Sink gagal setelah hasil tersimpan di KV | `nak` → redelivery mengirim ulang hasil dari KV **tanpa inference** |
@@ -80,6 +82,10 @@ stream_sequence, original_payload, failed_at`.
   hingga `LLM_QUEUE_TIMEOUT`, lalu di-`nak(LLM_UNAVAILABLE_NAK_DELAY)` **tanpa** menghitung percobaan.
   Health check `/health` dicek tiap `LLM_DOWN_POLL_INTERVAL` detik selama turun dan membuka gerbang
   begitu 200. Batas akhirnya `NATS_MAX_DELIVER` (default 10) delivery per pesan.
+- **Timeout ≠ llama.cpp down.** Setelah `JOB_TIMEOUT`, worker mengecek `/health`. Hanya timeout saat
+  server sehat (job memang terlalu panjang) yang dihitung; jumlahnya disimpan di KV (`timeouts`) sehingga
+  tetap berlaku lintas restart/worker. Dengan default, job yang selalu terlalu lama memakai GPU paling
+  banyak 2× `JOB_TIMEOUT`, bukan `MAX_PROCESSING_ATTEMPTS`×.
 - Dua lapis retry terpisah: `llm_attempt` (HTTP, di dalam satu delivery) dan `attempt` (pemrosesan,
   dihitung di KV, lewat redelivery JetStream). `MAX_PROCESSING_ATTEMPTS < NATS_MAX_DELIVER` divalidasi
   saat start.
@@ -87,6 +93,21 @@ stream_sequence, original_payload, failed_at`.
   **tidak** di-term (di-`nak`) dan alert dikirim.
 - Advisory `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<durable>` di-log + alert sebagai jaring
   pengaman.
+
+### Konfigurasi per model (homelab, RTX 3060 Ti 8 GB)
+
+| | gpt-oss-20b | qwen3-30b-a3b |
+|---|---|---|
+| Kecepatan terukur | ~30 token/s | ~12,5 token/s |
+| `JOB_TIMEOUT` | 300 | 600 (titik awal, belum hasil benchmark timeout) |
+| `LLM_READ_TIMEOUT` | 240 | 540 |
+| `JOB_TIMEOUT_MAX_RETRIES` | 1 | 1 |
+| `params.max_tokens` dari agent | ≥ 1024 | ≥ 1024 |
+
+Jaga `LLM_READ_TIMEOUT` < `JOB_TIMEOUT`: permintaan non-streaming baru dibalas setelah generasi selesai,
+jadi read timeout yang terlalu kecil memutus jawaban panjang dan memicu retry HTTP. Kedua model reasoning
+bisa menghabiskan `max_tokens` kecil untuk berpikir; di bawah ~1024 job berakhir di DLQ dengan pesan
+`max_tokens (N) habis…`.
 
 ## Concurrency, backpressure & GPU
 

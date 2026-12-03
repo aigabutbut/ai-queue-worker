@@ -96,7 +96,7 @@ class JobProcessor:
         delivery_count, stream_seq = _delivery_info(msg)
         token = bind(delivery_count=delivery_count, stream_seq=stream_seq)
         metrics.ACTIVE_JOBS.inc()
-        ctx: dict[str, Any] = {"job_id": None, "claimed": False, "attempts": 0}
+        ctx: dict[str, Any] = {"job_id": None, "claimed": False, "attempts": 0, "timeouts": 0}
         try:
             async with Heartbeat(msg, self._s.heartbeat_interval):
                 await self._process(msg, delivery_count, stream_seq, ctx)
@@ -154,10 +154,12 @@ class JobProcessor:
                 return
 
         attempts = (state.attempts if state else 0) + 1
+        timeouts = state.timeouts if state else 0
         claim = JobState(
             status=JobStatus.PROCESSING,
             worker_id=self.worker_id,
             attempts=attempts,
+            timeouts=timeouts,
             lease_until=time.time() + self._s.lease_seconds,
         )
         try:
@@ -166,7 +168,7 @@ class JobProcessor:
             log.info("klaim job kalah (CAS), ditunda")
             await msg.nak(delay=self._s.nak_delay(1))
             return
-        ctx.update(claimed=True, attempts=attempts)
+        ctx.update(claimed=True, attempts=attempts, timeouts=timeouts)
         bind(attempt=attempts)
         log.info("job diklaim, mulai diproses")
 
@@ -177,7 +179,7 @@ class JobProcessor:
         except LLMQueueTimeoutError as exc:
             # Bukan kegagalan job: kapasitas GPU penuh. Attempt tidak dihitung.
             log.warning("slot inference penuh, job ditunda", extra={"error": str(exc)})
-            await self._release(job.job_id, attempts - 1, str(exc))
+            await self._release(job.job_id, attempts - 1, str(exc), timeouts)
             await msg.nak(delay=self._s.nak_delay(1))
             return
         except PermanentJobError as exc:
@@ -188,28 +190,39 @@ class JobProcessor:
                                     stream_seq)
             return
         except (TransientLLMError, JobTimeoutError) as exc:
-            if (isinstance(exc, TransientLLMError) and exc.unavailable
-                    and delivery_count < self._s.nats_max_deliver):
+            is_timeout = isinstance(exc, JobTimeoutError)
+            llama_down = isinstance(exc, TransientLLMError) and exc.unavailable
+            if is_timeout and not llama_down:
+                # Timeout saat llama.cpp restart / memuat ulang model bukan kesalahan job.
+                llama_down = not await self._llama_healthy()
+            if llama_down and delivery_count < self._s.nats_max_deliver:
                 # llama.cpp mati / memuat model: bukan kesalahan job → tunda tanpa menghitung percobaan.
                 self.gate.mark_down(str(exc))
                 log.warning("llama.cpp tidak tersedia, job ditunda (tidak dihitung sebagai percobaan)",
                             extra={"error": str(exc)})
-                await self._release(job.job_id, attempts - 1, str(exc))
+                await self._release(job.job_id, attempts - 1, str(exc), timeouts)
                 await msg.nak(delay=self._s.llm_unavailable_nak_delay)
                 metrics.JOBS_PROCESSED.labels("deferred").inc()
                 return
-            reason = "timeout" if isinstance(exc, JobTimeoutError) else "llm_unavailable"
+            reason = "timeout" if is_timeout else "llm_unavailable"
+            error = str(exc)
+            if is_timeout:
+                timeouts += 1
+                error = (f"{exc} (timeout ke-{timeouts}); kurangi params.max_tokens atau naikkan JOB_TIMEOUT "
+                         "untuk model ini")
             metrics.JOBS_FAILED.labels(reason).inc()
             self._alerter.record_failure(job.job_id, reason)
-            exhausted = attempts >= self._s.max_processing_attempts or delivery_count >= self._s.nats_max_deliver
+            exhausted = (attempts >= self._s.max_processing_attempts
+                         or delivery_count >= self._s.nats_max_deliver
+                         or timeouts > self._s.job_timeout_max_retries)
             if exhausted:
-                log.error("percobaan habis, job ke DLQ", extra={"error": str(exc)})
-                await self._dead_letter(msg, job, f"retries_exhausted:{reason}", str(exc), attempts,
+                log.error("percobaan habis, job ke DLQ", extra={"error": error})
+                await self._dead_letter(msg, job, f"retries_exhausted:{reason}", error, attempts,
                                         delivery_count, stream_seq)
             else:
                 delay = self._s.nak_delay(attempts)
-                log.warning("job gagal sementara, nak", extra={"error": str(exc), "retry_in_s": delay})
-                await self._release(job.job_id, attempts, str(exc))
+                log.warning("job gagal sementara, nak", extra={"error": error, "retry_in_s": delay})
+                await self._release(job.job_id, attempts, error, timeouts)
                 await msg.nak(delay=delay)
                 metrics.JOBS_PROCESSED.labels("retried").inc()
             return
@@ -274,11 +287,21 @@ class JobProcessor:
         else:
             log.warning("job sudah selesai tetapi hasil tidak tersimpan di KV, ack saja")
 
-    async def _release(self, job_id: str, attempts: int, error: str) -> None:
+    async def _llama_healthy(self) -> bool:
+        """Cek cepat /health setelah timeout: membedakan job yang memang lambat dari llama.cpp yang down."""
+        if not self.gate.available:
+            return False
+        try:
+            return await asyncio.wait_for(self._llm.health_check(), self._s.llm_connect_timeout + 1)
+        except Exception:
+            return False
+
+    async def _release(self, job_id: str, attempts: int, error: str, timeouts: int = 0) -> None:
         """Lepas lease agar redelivery (worker mana pun) bisa langsung mengklaim."""
         try:
             await self._store.put(job_id, JobState(status=JobStatus.RETRY_WAIT, worker_id=self.worker_id,
-                                                   attempts=max(0, attempts), error=error[:1000]))
+                                                   attempts=max(0, attempts), timeouts=timeouts,
+                                                   error=error[:1000]))
         except Exception as exc:  # lease akan kedaluwarsa sendiri
             log.warning("gagal melepas lease KV", extra={"error": repr(exc)})
 
@@ -316,7 +339,8 @@ class JobProcessor:
         async def cleanup() -> None:
             if ctx["claimed"] and ctx["job_id"]:
                 # Attempt tidak dihitung: dibatalkan karena shutdown, bukan karena gagal.
-                await self._release(ctx["job_id"], ctx["attempts"] - 1, "dibatalkan saat shutdown")
+                await self._release(ctx["job_id"], ctx["attempts"] - 1, "dibatalkan saat shutdown",
+                                    ctx["timeouts"])
             await self._safe_nak(msg, None)
 
         try:

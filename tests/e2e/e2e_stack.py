@@ -146,7 +146,7 @@ class Stack:
             LLM_HEALTH_INTERVAL="5",
             LLM_DOWN_POLL_INTERVAL="0.5",
             LLM_UNAVAILABLE_NAK_DELAY="1",
-            JOB_TIMEOUT="60",
+            JOB_TIMEOUT="20",
             OUTPUT_MODE="both",
             OUTPUT_DIR=str(self.results_dir),
             TELEGRAM_BOT_TOKEN="1:fake",
