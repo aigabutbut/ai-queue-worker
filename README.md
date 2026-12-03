@@ -190,6 +190,7 @@ host Proxmox: Docker di VM dikendalikan lewat `qm guest exec`, job dikirim ke NA
 **Destruktif** — me-restart worker, NATS, dan llama.cpp; monitoring akan mengirim alert down → pulih.
 
 ```bash
+export RT_HOST=<docker-host-ip> RT_VMID=<proxmox-vmid> RT_LLAMA_CTR=<llama-container>
 python scripts/resilience_homelab.py                       # semua skenario, ±10 menit
 OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
 ```
@@ -203,7 +204,8 @@ OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
 | `outage` | llama.cpp mati `OUTAGE_SECONDS`: job ditunda (attempt tidak bertambah), selesai setelah pulih |
 | `persist` | restart NATS + worker: status/hasil di KV, file hasil, dan consumer tetap utuh |
 
-Target diatur lewat env `RT_*` (lihat docstring skrip; default = VM 100 homelab). Hasil terakhir
+Target wajib diatur lewat env `RT_HOST`, `RT_VMID`, `RT_LLAMA_CTR` (opsional lainnya: lihat docstring
+skrip). Hasil terakhir
 (2026-12-03): 18/18 lulus + pemadaman llama.cpp 96 detik.
 
 ### CI
@@ -232,7 +234,8 @@ port 8088). Gateway mem-publish ke `jobs.ai.process` dan membaca status/hasil da
   nilai `wait`.
 
 Contoh workflow siap impor: [examples/n8n-ai-job.json](examples/n8n-ai-job.json) (Manual Trigger →
-HTTP Request `POST /v1/jobs?wait=300` → ambil `result.output`). Buat credential **Header Auth** di n8n
+HTTP Request `POST /v1/jobs?wait=300` → ambil `result.output`). Ganti `<gateway-host>` di URL node
+HTTP Request dengan alamat host Docker. Buat credential **Header Auth** di n8n
 (`Name: X-API-Key`, `Value: <GATEWAY_API_KEY>`) lalu pilih di node HTTP Request.
 
 ## Alert lewat Gatus

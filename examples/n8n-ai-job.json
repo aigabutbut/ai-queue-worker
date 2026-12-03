@@ -12,7 +12,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://192.168.18.175:8088/v1/jobs?wait=300",
+        "url": "http://<gateway-host>:8088/v1/jobs?wait=300",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,

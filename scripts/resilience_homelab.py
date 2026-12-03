@@ -10,13 +10,14 @@ agent). Skenario:
   persist  restart NATS + worker → status/hasil di KV dan file tetap utuh
 
 Usage:
-  python scripts/resilience_homelab.py            # semua skenario (±10 menit)
+  RT_HOST=10.0.0.5 RT_VMID=100 RT_LLAMA_CTR=llama python scripts/resilience_homelab.py   # semua (±10 menit)
   OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
 
-Konfigurasi lewat env (default = homelab VM 100):
-  RT_VMID=100 RT_HOST=192.168.18.175 RT_GATEWAY_KEY_FILE=/root/.ai-gateway-key
-  RT_WORKER=ai-queue-worker-worker-1 RT_NATS_CTR=ai-queue-worker-nats-1 RT_LLAMA_CTR=llama-gptoss
-  RT_LLAMA_PORT=8082 RT_METRICS_PORT=9108 RT_GATEWAY_PORT=8088 RT_NATS_PORT=4222
+Konfigurasi lewat env:
+  wajib    RT_HOST=<ip host Docker> RT_VMID=<vmid Proxmox> RT_LLAMA_CTR=<container llama.cpp>
+  opsional RT_GATEWAY_KEY_FILE=/root/.ai-gateway-key RT_WORKER=ai-queue-worker-worker-1
+           RT_NATS_CTR=ai-queue-worker-nats-1
+  RT_LLAMA_PORT=8080 RT_METRICS_PORT=9108 RT_GATEWAY_PORT=8088 RT_NATS_PORT=4222
 
 Catatan: Gatus/monitoring akan mengirim alert down → pulih selama uji. Semua job memakai prefix unik
 `rt<angka>-` dan container selalu dinyalakan kembali di akhir (blok cleanup).
@@ -36,15 +37,18 @@ import urllib.request
 import nats
 from nats.js.errors import KeyNotFoundError
 
-VMID = os.environ.get("RT_VMID", "100")
-HOST = os.environ.get("RT_HOST", "192.168.18.175")
+_missing = [k for k in ("RT_HOST", "RT_VMID", "RT_LLAMA_CTR") if not os.environ.get(k)]
+if _missing:
+    sys.exit(f"set env {', '.join(_missing)} (lihat docstring)")
+VMID = os.environ["RT_VMID"]
+HOST = os.environ["RT_HOST"]
 NATS_URL = f"nats://{HOST}:{os.environ.get('RT_NATS_PORT', '4222')}"
-LLAMA = f"http://{HOST}:{os.environ.get('RT_LLAMA_PORT', '8082')}"
+LLAMA = f"http://{HOST}:{os.environ.get('RT_LLAMA_PORT', '8080')}"
 METRICS = f"http://{HOST}:{os.environ.get('RT_METRICS_PORT', '9108')}/metrics"
 GATEWAY = f"http://{HOST}:{os.environ.get('RT_GATEWAY_PORT', '8088')}"
 WORKER = os.environ.get("RT_WORKER", "ai-queue-worker-worker-1")
 NATS_CTR = os.environ.get("RT_NATS_CTR", "ai-queue-worker-nats-1")
-LLAMA_CTR = os.environ.get("RT_LLAMA_CTR", "llama-gptoss")
+LLAMA_CTR = os.environ["RT_LLAMA_CTR"]
 OUTAGE_SECONDS = float(os.environ.get("OUTAGE_SECONDS", "20"))
 RUN = f"rt{int(time.time()) % 100000}"
 with open(os.environ.get("RT_GATEWAY_KEY_FILE", "/root/.ai-gateway-key")) as _fh:
@@ -169,11 +173,11 @@ LONG = "Tulis esai sekitar 700 kata tentang sejarah komputer, dengan beberapa pa
 async def t_duplicate_dlq(c: Ctx) -> None:
     log("== T4: duplikasi, payload invalid, error permanen (DLQ)")
     jid = f"{RUN}-dup"
-    await c.publish(jid, "Sebutkan satu warna.", 64, msg_id=f"{jid}-a")
+    await c.publish(jid, "Sebutkan satu warna.", 512, msg_id=f"{jid}-a")
     st = await c.wait_state(jid, ("completed", "failed"), 120)
     check("T4 job pertama selesai", st and st["status"] == "completed", st and st["status"])
     calls_before = metric("ai_worker_llm_latency_seconds_count")
-    await c.publish(jid, "Sebutkan satu warna.", 64, msg_id=f"{jid}-b")  # Msg-Id beda → lolos dedup JetStream
+    await c.publish(jid, "Sebutkan satu warna.", 512, msg_id=f"{jid}-b")  # Msg-Id beda → lolos dedup JetStream
     await asyncio.sleep(4)
     st2 = await c.state(jid)
     calls_after = metric("ai_worker_llm_latency_seconds_count")
