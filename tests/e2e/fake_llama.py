@@ -6,7 +6,7 @@ Perilaku dikendalikan isi prompt (pesan terakhir):
   SLOWONCE:<n>   -> panggilan pertama tidur n detik, berikutnya cepat
   lainnya        -> sukses, output "echo:<prompt>"
 
-`GET /stats` mengembalikan jumlah panggilan per prompt dan teks alert Telegram yang diterima.
+`GET /stats` mengembalikan jumlah panggilan per prompt, teks alert Telegram, dan push Gatus yang diterima.
 Jalankan: python fake_llama.py <port>
 """
 
@@ -18,9 +18,11 @@ import threading
 import time
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
 
 calls: Counter[str] = Counter()
 telegram: list[str] = []
+gatus: list[dict] = []
 lock = threading.Lock()
 
 
@@ -44,10 +46,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"status": "ok"})
         if self.path == "/stats":
             with lock:
-                return self._send(200, {"calls": dict(calls), "telegram": list(telegram)})
+                return self._send(200, {"calls": dict(calls), "telegram": list(telegram), "gatus": list(gatus)})
         return self._send(404, {})
 
     def do_POST(self) -> None:
+        if self.path.startswith("/api/v1/endpoints/"):  # Gatus external endpoint push
+            url = urlsplit(self.path)
+            with lock:
+                gatus.append({"path": url.path, "query": dict(parse_qsl(url.query)),
+                              "auth": self.headers.get("Authorization")})
+            return self._send(200, {})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.startswith("/bot"):
             with lock:

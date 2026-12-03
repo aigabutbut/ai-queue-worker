@@ -117,6 +117,7 @@ class JobResult(BaseModel):
 
 
 class JobStatus(StrEnum):
+    QUEUED = "queued"  # ditulis HTTP gateway saat menerima job (producer)
     PROCESSING = "processing"
     RETRY_WAIT = "retry_wait"
     COMPLETED = "completed"

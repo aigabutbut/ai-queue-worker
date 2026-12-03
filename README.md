@@ -184,6 +184,49 @@ berikutnya, dan consumer tanpa pesan menggantung.
 gagal), serta build image Docker + smoke test (user non-root, exit code konfigurasi invalid / NATS tak
 terjangkau).
 
+## HTTP gateway (n8n)
+
+Klien tanpa library NATS (mis. **n8n**) memakai gateway `python -m ai_worker.gateway` (service `gateway`,
+port 8088). Gateway mem-publish ke `jobs.ai.process` dan membaca status/hasil dari KV `AI_JOB_STATE`.
+
+| Endpoint | Fungsi |
+|---|---|
+| `POST /v1/jobs[?wait=<detik>]` | Kirim job (schema sama dengan pesan NATS; `job_id` opsional, dibuat otomatis). `wait>0` → tunggu hasil: 200 bila selesai, 202 bila belum |
+| `GET /v1/jobs/{job_id}[?wait=<detik>]` | Status + hasil (`queued` / `processing` / `retry_wait` / `completed` / `failed`), 404 bila tidak dikenal |
+| `GET /healthz` | Koneksi NATS (tanpa auth) |
+
+- Auth: `Authorization: Bearer <GATEWAY_API_KEY>` atau `X-API-Key: <GATEWAY_API_KEY>`. Wajib diset bila
+  port terbuka ke LAN.
+- Idempotent: POST dengan `job_id` yang sudah `completed` langsung mengembalikan hasil tersimpan, tanpa
+  inference ulang. Di n8n pakai `job_id: 'n8n-' + $execution.id` agar retry node aman.
+- `wait` dibatasi `GATEWAY_MAX_WAIT` (default 600 detik). Set timeout node HTTP Request sedikit di atas
+  nilai `wait`.
+
+Contoh workflow siap impor: [examples/n8n-ai-job.json](examples/n8n-ai-job.json) (Manual Trigger →
+HTTP Request `POST /v1/jobs?wait=300` → ambil `result.output`). Buat credential **Header Auth** di n8n
+(`Name: X-API-Key`, `Value: <GATEWAY_API_KEY>`) lalu pilih di node HTTP Request.
+
+## Alert lewat Gatus
+
+Alternatif Telegram langsung: set `GATUS_URL` + `GATUS_TOKEN`, worker push status ke *external endpoint*
+Gatus (`GATUS_EXTERNAL_KEY`, default `vm-docker_ai-queue-worker-jobs`) setiap `GATUS_PUSH_INTERVAL` detik
+dan segera saat status berubah (≥ `ALERT_FAILURE_THRESHOLD` kegagalan beruntun, pulih, publish DLQ gagal,
+max-deliveries). Konfigurasi Gatus:
+
+```yaml
+external-endpoints:
+  - name: ai-queue-worker jobs
+    group: VM Docker
+    token: "${GATUS_PUSH_TOKEN}"
+    heartbeat:
+      interval: 5m          # alert juga bila worker berhenti melapor
+    alerts:
+      - type: telegram
+        failure-threshold: 1
+        success-threshold: 1
+        send-on-resolved: true
+```
+
 ## Observability
 
 - Log JSON ke stdout: `ts, level, logger, msg, service, worker_id, job_id, attempt, llm_attempt,

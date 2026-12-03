@@ -15,7 +15,7 @@ import time
 from typing import Any, Protocol
 
 from . import metrics
-from .alerter import TelegramAlerter
+from .alerter import MultiAlerter, TelegramAlerter
 from .config import Settings
 from .dlq import DeadLetterPublisher
 from .errors import (
@@ -71,7 +71,7 @@ class JobProcessor:
         llm: ChatBackend,
         sink: ResultSink,
         dlq: DeadLetterPublisher,
-        alerter: TelegramAlerter,
+        alerter: TelegramAlerter | MultiAlerter,
         llm_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self._s = settings

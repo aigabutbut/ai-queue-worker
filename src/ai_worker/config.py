@@ -87,6 +87,17 @@ class Settings(BaseSettings):
     telegram_api_base: str = "https://api.telegram.org"
     alert_failure_threshold: int = Field(default=3, ge=1)
     alert_cooldown_seconds: float = Field(default=600.0, ge=0)
+    # Gatus external endpoint: worker melaporkan status job (push) → alert lewat Gatus.
+    gatus_url: str | None = None
+    gatus_external_key: str = "vm-docker_ai-queue-worker-jobs"
+    gatus_token: SecretStr | None = None
+    gatus_push_interval: float = Field(default=60.0, ge=5)
+
+    # --- HTTP gateway (untuk n8n / klien tanpa NATS) ------------------------
+    gateway_host: str = "0.0.0.0"
+    gateway_port: int = Field(default=8088, ge=1, le=65535)
+    gateway_api_key: SecretStr | None = None
+    gateway_max_wait: float = Field(default=600.0, ge=0)
 
     # --- operasional -------------------------------------------------------
     metrics_port: int = Field(default=9108, ge=0, le=65535)  # 0 = nonaktif
@@ -136,6 +147,8 @@ class Settings(BaseSettings):
             raise ValueError("NATS_ACK_WAIT terlalu kecil untuk interval heartbeat")
         if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
             raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
+        if bool(self.gatus_url) != bool(self.gatus_token):
+            raise ValueError("GATUS_URL dan GATUS_TOKEN harus diisi bersamaan")
         return self
 
     # --- nilai turunan -----------------------------------------------------
@@ -156,6 +169,10 @@ class Settings(BaseSettings):
     @property
     def telegram_enabled(self) -> bool:
         return bool(self.telegram_bot_token and self.telegram_chat_id)
+
+    @property
+    def gatus_enabled(self) -> bool:
+        return bool(self.gatus_url and self.gatus_token)
 
     @cached_property
     def writes_file(self) -> bool:

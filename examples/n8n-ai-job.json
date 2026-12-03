@@ -1,0 +1,63 @@
+{
+  "name": "AI Queue Worker - contoh",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "7d6f0f4e-6a5b-4f0e-9c1e-1a2b3c4d5e01",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://192.168.18.175:8088/v1/jobs?wait=300",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: 'n8n-' + $execution.id, system_prompt: 'Jawab singkat dalam Bahasa Indonesia.', prompt: 'Jelaskan apa itu NATS JetStream dalam satu kalimat.', params: { max_tokens: 1024 }, metadata: { agent: 'n8n', workflow: $workflow.name } }) }}",
+        "options": {
+          "timeout": 310000
+        }
+      },
+      "id": "7d6f0f4e-6a5b-4f0e-9c1e-1a2b3c4d5e02",
+      "name": "Kirim job AI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "jawaban",
+              "value": "={{ $json.result.output }}",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "status",
+              "value": "={{ $json.status }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7d6f0f4e-6a5b-4f0e-9c1e-1a2b3c4d5e03",
+      "name": "Ambil jawaban",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [480, 0]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Kirim job AI", "type": "main", "index": 0 }]] },
+    "Kirim job AI": { "main": [[{ "node": "Ambil jawaban", "type": "main", "index": 0 }]] }
+  },
+  "settings": {}
+}

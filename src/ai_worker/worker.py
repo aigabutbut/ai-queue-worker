@@ -16,7 +16,7 @@ from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
 from nats.js.errors import BucketNotFoundError, NotFoundError
 
 from . import metrics
-from .alerter import TelegramAlerter
+from .alerter import GatusReporter, build_alerter
 from .config import Settings
 from .dlq import DeadLetterPublisher
 from .errors import StartupError
@@ -53,7 +53,7 @@ class Worker:
         self._inflight: set[asyncio.Task[None]] = set()
         self._aux_tasks: list[asyncio.Task[None]] = []
         self.llm = LlamaClient(settings)
-        self.alerter = TelegramAlerter(settings)
+        self.alerter = build_alerter(settings)
         self.processor: JobProcessor | None = None
 
     # ------------------------------------------------------------- lifecycle
@@ -75,6 +75,9 @@ class Worker:
                 alerter=self.alerter,
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
+            for reporter in self.alerter.alerters:
+                if isinstance(reporter, GatusReporter):
+                    self._aux_tasks.append(asyncio.create_task(reporter.run(self.stop_event), name="gatus-push"))
             await self._subscribe_advisories()
             log.info("worker siap", extra={
                 "subject": self.s.nats_subject, "durable": self.s.nats_durable,

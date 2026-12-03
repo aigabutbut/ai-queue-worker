@@ -38,6 +38,22 @@ services:
     # Jika NATS existing berjalan di jaringan Docker lain, sambungkan di sini:
     # networks: [default, empire]
 
+  gateway:
+    image: ai-queue-worker:0.1.0
+    entrypoint: ["python", "-m", "ai_worker.gateway"]
+    env_file: .env
+    environment:
+      METRICS_PORT: "0"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_HOST_PORT:-8088}:8088"
+    depends_on:
+      - worker
+
   nats:
     image: nats:2.12-alpine
     profiles: ["dev"]

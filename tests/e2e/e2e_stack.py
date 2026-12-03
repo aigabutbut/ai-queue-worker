@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -64,8 +65,8 @@ class WorkerProc:
     def log_records(self) -> list[dict]:
         return [json.loads(line) for line in self.log.splitlines() if line.strip()]
 
-    async def wait_ready(self, timeout: float = 20) -> bool:
-        return await wait_for(lambda: "worker siap" in self.log or self.proc.poll() is not None, timeout) \
+    async def wait_ready(self, timeout: float = 20, marker: str = "worker siap") -> bool:
+        return await wait_for(lambda: marker in self.log or self.proc.poll() is not None, timeout) \
             and self.proc.poll() is None
 
     def terminate(self) -> None:
@@ -88,6 +89,7 @@ class Stack:
         self.nats_port = free_port()
         self.llama_port = free_port()
         self.metrics_port = free_port()
+        self.gateway_port = free_port()
         self.nats_url = f"nats://127.0.0.1:{self.nats_port}"
         self._procs: list[subprocess.Popen] = []
         self.workers: list[WorkerProc] = []
@@ -149,6 +151,11 @@ class Stack:
             TELEGRAM_CHAT_ID="42",
             TELEGRAM_API_BASE=f"http://127.0.0.1:{self.llama_port}",
             ALERT_FAILURE_THRESHOLD="3",
+            GATUS_URL=f"http://127.0.0.1:{self.llama_port}",
+            GATUS_TOKEN="gatus-e2e",
+            GATUS_PUSH_INTERVAL="5",
+            GATEWAY_PORT=str(self.gateway_port),
+            GATEWAY_API_KEY="gw-e2e",
             METRICS_PORT=str(self.metrics_port),
             SHUTDOWN_TIMEOUT="20",
             ALIVE_FILE=str(self.workdir / "alive"),
@@ -163,6 +170,25 @@ class Stack:
         w = WorkerProc(proc, self.workdir / log_name)
         self.workers.append(w)
         return w
+
+    def start_gateway(self, name: str = "gateway", **overrides: str) -> WorkerProc:
+        log_name = f"{name}.log"
+        proc = self._spawn([sys.executable, "-m", "ai_worker.gateway"], log_name, env=self.worker_env(**overrides))
+        g = WorkerProc(proc, self.workdir / log_name)
+        self.workers.append(g)
+        return g
+
+    def gateway(self, method: str, path: str, body: dict | None = None, key: str | None = "gw-e2e",
+                timeout: float = 60) -> tuple[int, dict]:
+        req = urllib.request.Request(f"http://127.0.0.1:{self.gateway_port}{path}", method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json",
+                                              **({"X-API-Key": key} if key else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
 
     # --- observasi ---------------------------------------------------------
     @property

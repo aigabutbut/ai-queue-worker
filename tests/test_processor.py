@@ -207,3 +207,13 @@ async def test_same_job_id_concurrently_is_deferred(make_harness):
     gate.set()
     await t1
     assert m1.final == "ack" and m2.final == "nak" and h.llm.calls == 1
+
+
+async def test_queued_state_from_gateway_is_claimed(make_harness):
+    h = make_harness(ok_response("dari gateway"))
+    await h.store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+    msg = FakeMsg(job())
+    await h.processor.handle(msg)
+    assert msg.final == "ack"
+    st = await state_of(h)
+    assert st.status == JobStatus.COMPLETED and st.attempts == 1

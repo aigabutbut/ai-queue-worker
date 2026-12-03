@@ -97,7 +97,7 @@ jobs:
           docker image ls ai-queue-worker:ci
           # Paket ter-install dan berjalan sebagai user non-root.
           test "$(docker run --rm --entrypoint id ai-queue-worker:ci -u)" = "10001"
-          docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_worker, nats, httpx; print(ai_worker.__version__)"
+          docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_worker, ai_worker.gateway, nats, httpx, aiohttp; print(ai_worker.__version__)"
           # Konfigurasi tidak valid harus keluar dengan kode 2.
           set +e
           docker run --rm -e MAX_PROCESSING_ATTEMPTS=9 -e METRICS_PORT=0 ai-queue-worker:ci

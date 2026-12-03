@@ -32,6 +32,11 @@ services:
       nats:
         condition: service_healthy
 
+  gateway:
+    depends_on:
+      nats:
+        condition: service_healthy
+
 volumes:
   nats-data:
     name: ai-queue-worker-nats-data

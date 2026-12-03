@@ -122,6 +122,13 @@ async def test_persistent_failure_dead_letters_after_max_attempts(stack: Stack, 
     assert await wait_for(
         lambda: any("kegagalan job beruntun" in t for t in stack.llama_stats()["telegram"]), 5
     )
+    # Laporan yang sama ke Gatus external endpoint (alerting terpusat).
+    assert await wait_for(lambda: any(
+        p["query"].get("success") == "false" and "kegagalan job beruntun" in p["query"].get("error", "")
+        for p in stack.llama_stats()["gatus"]), 5)
+    push = stack.llama_stats()["gatus"][-1]
+    assert push["path"] == "/api/v1/endpoints/vm-docker_ai-queue-worker-jobs/external"
+    assert push["auth"] == "Bearer gatus-e2e"
 
 
 async def test_long_job_kept_alive_by_heartbeat(stack: Stack, bus: Bus) -> None:
@@ -132,6 +139,7 @@ async def test_long_job_kept_alive_by_heartbeat(stack: Stack, bus: Bus) -> None:
     assert stack.llama_calls("SLOW:12") == 1
     # Sukses setelah rangkaian kegagalan → alert pemulihan.
     assert await wait_for(lambda: any("pulih" in t for t in stack.llama_stats()["telegram"]), 5)
+    assert await wait_for(lambda: stack.llama_stats()["gatus"][-1]["query"] == {"success": "true"}, 10)
 
 
 async def test_prometheus_metrics(stack: Stack, bus: Bus) -> None:
@@ -146,6 +154,45 @@ async def test_logs_are_structured_json(worker: WorkerProc) -> None:
     assert records
     assert any(r.get("job_id") == "e2e-ok" and "attempt" in r for r in records)
     assert all(r.get("worker_id") == "e2e-worker" for r in records)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def gateway(stack: Stack, worker: WorkerProc) -> AsyncIterator[WorkerProc]:
+    g = stack.start_gateway()
+    assert await g.wait_ready(marker="gateway siap"), f"gateway gagal start:\n{g.log}"
+    yield g
+    g.terminate()
+
+
+async def test_gateway_requires_api_key(stack: Stack, gateway: WorkerProc) -> None:
+    status, _ = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs", {"prompt": "x"}, None)
+    assert status == 401
+
+
+async def test_gateway_submit_and_wait_for_result(stack: Stack, gateway: WorkerProc) -> None:
+    body = {"job_id": "gw-1", "prompt": "lewat gateway", "metadata": {"agent": "n8n"}}
+    status, resp = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=20", body)
+    assert status == 200, resp
+    assert resp["status"] == "completed" and resp["result"]["output"] == "echo:lewat gateway"
+    assert resp["result"]["metadata"] == {"agent": "n8n"}
+
+    # Kirim ulang job_id yang sama → hasil tersimpan, tanpa inference ulang.
+    status, again = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=5", body)
+    assert status == 200 and again["result"]["output"] == "echo:lewat gateway"
+    assert stack.llama_calls("lewat gateway") == 1
+
+    status, got = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/gw-1")
+    assert status == 200 and got["status"] == "completed"
+    status, _ = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/tidak-ada")
+    assert status == 404
+
+
+async def test_gateway_async_then_poll(stack: Stack, gateway: WorkerProc) -> None:
+    status, resp = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs", {"prompt": "SLOW:2"})
+    assert status == 202 and resp["status"] in ("queued", "processing")
+    job_id = resp["job_id"]
+    status, done = await asyncio.to_thread(stack.gateway, "GET", f"/v1/jobs/{job_id}?wait=20")
+    assert status == 200 and done["result"]["output"] == "echo:SLOW:2"
 
 
 async def test_sigterm_finishes_running_job_before_exit(stack: Stack, bus: Bus, worker: WorkerProc) -> None:
