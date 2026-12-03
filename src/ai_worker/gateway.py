@@ -23,6 +23,7 @@ import time
 import uuid
 from typing import Any
 
+import nats.errors
 from aiohttp import web
 from pydantic import ValidationError
 
@@ -36,6 +37,8 @@ from .state import JobStateStore
 log = logging.getLogger("ai_worker.gateway")
 
 TERMINAL = (JobStatus.COMPLETED, JobStatus.FAILED)
+# Kegagalan sementara NATS (restart, reconnect) — termasuk nats.errors.TimeoutError.
+NATS_ERRORS = (TimeoutError, nats.errors.Error)
 POLL_INTERVAL = 0.5
 SETTINGS_KEY: web.AppKey[Settings] = web.AppKey("settings", Settings)
 
@@ -61,6 +64,8 @@ class Gateway:
         self.store = store
         self.js = js
         self._health = health  # callable -> bool (koneksi NATS)
+        # Di-set saat gateway dimatikan: long-poll segera dijawab dengan status terakhir.
+        self.stopping = asyncio.Event()
 
     # ------------------------------------------------------------------ app
     def app(self) -> web.Application:
@@ -112,20 +117,32 @@ class Gateway:
         except InvalidJobError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
-        state, _ = await self.store.get(job.job_id)
-        if state is None:
-            try:
-                await self.store.claim(job.job_id, JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
-                state = JobState(status=JobStatus.QUEUED, worker_id="gateway")
-            except ClaimConflictError:
-                state, _ = await self.store.get(job.job_id)
-        if state is None or state.status == JobStatus.QUEUED:
-            # Publish ulang aman: dedup JetStream (Nats-Msg-Id) + idempotency KV di worker.
-            await self.js.publish(self.s.nats_subject, job.model_dump_json(exclude_none=True).encode(),
-                                  timeout=self.s.nats_publish_timeout,
-                                  headers={"Nats-Msg-Id": f"job-{job.job_id}"})
-            log.info("job diterima", extra={"job_id": job.job_id, "agent": job.metadata.get("agent")})
+        try:
+            state, _ = await self.store.get(job.job_id)
+            if state is None:
+                try:
+                    await self.store.claim(job.job_id, JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+                    state = JobState(status=JobStatus.QUEUED, worker_id="gateway")
+                except ClaimConflictError:
+                    state, _ = await self.store.get(job.job_id)
+            if state is None or state.status == JobStatus.QUEUED:
+                # Publish ulang aman: dedup JetStream (Nats-Msg-Id) + idempotency KV di worker.
+                await self.js.publish(self.s.nats_subject, job.model_dump_json(exclude_none=True).encode(),
+                                      timeout=self.s.nats_publish_timeout,
+                                      headers={"Nats-Msg-Id": f"job-{job.job_id}"})
+                log.info("job diterima", extra={"job_id": job.job_id, "agent": job.metadata.get("agent")})
+        except NATS_ERRORS as exc:
+            log.warning("NATS tidak tersedia saat menerima job", extra={"job_id": job.job_id, "error": repr(exc)})
+            return self._unavailable(job.job_id, "job belum tentu diterima")
         return await self._respond(job.job_id, wait)
+
+    @staticmethod
+    def _unavailable(job_id: str, detail: str) -> web.Response:
+        """503 eksplisit + job_id: aman diulang (idempotent per job_id)."""
+        return web.json_response(
+            {"job_id": job_id, "status": "unavailable", "error": f"NATS sementara tidak tersedia ({detail}); "
+             "ulangi request dengan job_id yang sama"},
+            status=503, headers={"Retry-After": "5"})
 
     async def get_job(self, request: web.Request) -> web.Response:
         job_id = request.match_info["job_id"]
@@ -133,14 +150,24 @@ class Gateway:
 
     async def _respond(self, job_id: str, wait: float, unknown_status: int = 202) -> web.Response:
         deadline = time.monotonic() + wait
+        state: JobState | None = None
+        read_ok = False
         while True:
             try:
                 state, _ = await self.store.get(job_id)
+                read_ok = True
             except ValidationError:
                 return web.json_response({"error": "status job tidak terbaca"}, status=500)
-            if (state is not None and state.status in TERMINAL) or time.monotonic() >= deadline:
+            except NATS_ERRORS as exc:
+                # NATS restart/redeploy: terus coba sampai batas wait, jangan bocorkan TimeoutError (→ 504).
+                log.warning("gagal membaca status job, mencoba lagi", extra={"job_id": job_id, "error": repr(exc)})
+            terminal = state is not None and state.status in TERMINAL
+            if terminal or time.monotonic() >= deadline or self.stopping.is_set():
                 break
-            await asyncio.sleep(POLL_INTERVAL)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.stopping.wait(), POLL_INTERVAL)
+        if not read_ok:
+            return self._unavailable(job_id, "status job tidak terbaca")
         body = job_view(job_id, state)
         if state is None:
             return web.json_response(body, status=unknown_status)
@@ -192,6 +219,7 @@ async def serve(settings: Settings) -> None:
     log.info("gateway siap", extra={"port": settings.gateway_port, "subject": settings.nats_subject})
     await stop.wait()
     log.info("gateway berhenti")
+    gw.stopping.set()  # long-poll yang berjalan langsung dijawab 202 + status terakhir
     await runner.cleanup()
     with contextlib.suppress(Exception):
         await asyncio.wait_for(nc.drain(), 10)

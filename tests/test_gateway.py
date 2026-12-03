@@ -96,3 +96,66 @@ async def test_get_job(gw):
     body = await (await client.get("/v1/jobs/job-f", headers=AUTH)).json()
     assert body["status"] == "failed" and body["error"] == "permanent"
     assert (await client.get("/v1/jobs/job-f?wait=abc", headers=AUTH)).status == 400
+
+
+class FlakyStore:
+    """Membungkus store: melempar TimeoutError (NATS restart) untuk N panggilan pertama."""
+
+    def __init__(self, inner, failures):
+        self.inner, self.failures = inner, failures
+
+    async def get(self, job_id):
+        if self.failures > 0:
+            self.failures -= 1
+            raise TimeoutError("nats: timeout")
+        return await self.inner.get(job_id)
+
+    async def claim(self, *a):
+        return await self.inner.claim(*a)
+
+
+async def _client(store, js, **kw):
+    s = make_settings(gateway_api_key="secret", gateway_max_wait=5, **kw)
+    gw = Gateway(s, store, js)
+    client = TestClient(TestServer(gw.app()))
+    await client.start_server()
+    return gw, client
+
+
+async def test_nats_blip_during_long_poll_recovers():
+    inner = JobStateStore(FakeKV())
+    await complete(inner, "job-blip", "tetap dapat")
+    _gw, client = await _client(FlakyStore(inner, failures=2), FakeJS())
+    try:
+        resp = await client.get("/v1/jobs/job-blip?wait=5", headers=AUTH)
+        assert resp.status == 200 and (await resp.json())["result"]["output"] == "tetap dapat"
+    finally:
+        await client.close()
+
+
+async def test_nats_down_returns_503_with_job_id_not_504():
+    _gw, client = await _client(FlakyStore(JobStateStore(FakeKV()), failures=10**6), FakeJS())
+    try:
+        resp = await client.get("/v1/jobs/job-x?wait=1", headers=AUTH)
+        body = await resp.json()
+        assert resp.status == 503 and body["job_id"] == "job-x" and resp.headers["Retry-After"] == "5"
+        resp = await client.post("/v1/jobs", json={"job_id": "job-y", "prompt": "x"}, headers=AUTH)
+        assert resp.status == 503 and (await resp.json())["job_id"] == "job-y"
+    finally:
+        await client.close()
+
+
+async def test_shutdown_answers_pending_long_poll_with_202():
+    store = JobStateStore(FakeKV())
+    gw, client = await _client(store, FakeJS())
+    try:
+        task = asyncio.create_task(client.post("/v1/jobs?wait=5", json={"job_id": "job-s", "prompt": "x"},
+                                               headers=AUTH))
+        await asyncio.sleep(0.3)
+        started = asyncio.get_running_loop().time()
+        gw.stopping.set()
+        resp = await task
+        assert resp.status == 202 and (await resp.json())["status"] == "queued"
+        assert asyncio.get_running_loop().time() - started < 1.5
+    finally:
+        await client.close()
