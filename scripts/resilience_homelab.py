@@ -7,6 +7,7 @@ agent). Skenario:
   graceful restart worker (SIGTERM) saat job pendek & panjang (> SHUTDOWN_TIMEOUT) berjalan
   kill     worker di-SIGKILL saat job berjalan → redelivery + klaim ulang
   outage   llama.cpp dihentikan OUTAGE_SECONDS lalu dihidupkan → job ditunda, bukan DLQ
+  tokens   max_tokens sangat kecil: tidak boleh ada job completed dengan jawaban kosong
   persist  restart NATS + worker → status/hasil di KV dan file tetap utuh
 
 Usage:
@@ -354,8 +355,30 @@ async def t_persistence(c: Ctx) -> None:
           f"ack_pending={ci.num_ack_pending} pending={ci.num_pending}")
 
 
+async def t_token_budget(c: Ctx) -> None:
+    log("== T6: max_tokens sangat kecil (model reasoning bisa menghabiskannya sebelum menjawab)")
+    outcomes = []
+    for i, (prompt, tokens) in enumerate([
+        ("Hitung 17 x 23 dan jelaskan langkahnya.", 8),
+        ("Apa perbedaan TCP dan UDP? Jelaskan rinci.", 24),
+    ]):
+        jid = f"{RUN}-tokens-{i}"
+        await c.publish(jid, prompt, tokens)
+        st = await c.wait_state(jid, ("completed", "failed"), 120)
+        out = ((st or {}).get("result") or {}).get("output")
+        letter = (c.dlq.get(jid) or [{}])[-1]
+        outcomes.append((tokens, st and st["status"], out, letter.get("error", "")))
+        log(f"   max_tokens={tokens}: status={st and st['status']} output={out!r:.40} "
+            f"dlq={letter.get('error', '')[:70]}")
+    bad = [o for o in outcomes if o[1] == "completed" and not (o[2] or "").strip()]
+    ok_failed = all("max_tokens" in o[3] for o in outcomes if o[1] == "failed")
+    check("T6 tidak ada job completed dengan jawaban kosong", not bad, f"{len(bad)} kosong")
+    check("T6 job yang gagal karena token membawa pesan max_tokens yang jelas", ok_failed,
+          ", ".join(f"{o[0]}→{o[1]}" for o in outcomes))
+
+
 TESTS = {"dup": t_duplicate_dlq, "conc": t_concurrency, "graceful": t_graceful_restart,
-         "kill": t_kill_restart, "outage": t_llama_outage, "persist": t_persistence}
+         "kill": t_kill_restart, "outage": t_llama_outage, "tokens": t_token_budget, "persist": t_persistence}
 
 
 async def main() -> int:

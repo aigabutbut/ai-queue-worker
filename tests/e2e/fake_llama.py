@@ -3,6 +3,7 @@
 Perilaku dikendalikan isi prompt (pesan terakhir):
   FAIL500        -> selalu HTTP 500 (kegagalan yang dihitung sebagai percobaan)
   FAIL503        -> selalu HTTP 503 (llama.cpp dianggap tidak tersedia → job ditunda)
+  EMPTYLEN       -> HTTP 200, content kosong + finish_reason=length (token habis untuk reasoning)
   SLOW:<n>       -> tidur n detik lalu sukses
   SLOWONCE:<n>   -> panggilan pertama tidur n detik, berikutnya cepat
   lainnya        -> sukses, output "echo:<prompt>"
@@ -76,6 +77,13 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             calls[prompt] += 1
             n = calls[prompt]
+        if prompt.startswith("EMPTYLEN"):
+            return self._send(200, {
+                "model": body["model"],
+                "choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "hmm..."},
+                             "finish_reason": "length"}],
+                "usage": {"completion_tokens": body.get("max_tokens", 0)},
+            })
         if prompt.startswith("FAIL500"):
             return self._send(500, {"error": "internal"})
         if prompt.startswith("FAIL503"):

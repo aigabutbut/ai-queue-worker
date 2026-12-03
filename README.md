@@ -68,6 +68,7 @@ stream_sequence, original_payload, failed_at`.
 | HTTP 408/425/429/5xx, timeout/koneksi | Retry HTTP dengan exponential backoff + jitter (maks `LLM_MAX_RETRIES`, menghormati `Retry-After`) |
 | Koneksi ditolak / HTTP 503 (model dimuat) setelah retry | Gerbang LLM ditutup, job ditunda tanpa dihitung percobaan, fetch dijeda sampai `/health` 200 |
 | HTTP 4xx lainnya dari llama.cpp | Gagal permanen → DLQ |
+| Jawaban kosong karena `max_tokens` habis (`finish_reason=length`, biasanya untuk reasoning) | Gagal permanen → DLQ dengan saran menaikkan `max_tokens` |
 | Payload/schema tidak valid | DLQ |
 | Retry HTTP habis atau `JOB_TIMEOUT` terlampaui | `nak(delay)` dengan backoff (`NATS_NAK_DELAY_BASE`·2ⁿ, maks `NATS_NAK_DELAY_MAX`) |
 | Percobaan ke-`MAX_PROCESSING_ATTEMPTS` gagal, atau delivery terakhir JetStream | DLQ |
@@ -202,6 +203,7 @@ OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
 | `graceful` | SIGTERM: job pendek diselesaikan dulu; job > `SHUTDOWN_TIMEOUT` dibatalkan & diulang tanpa menghitung attempt |
 | `kill` | SIGKILL: redelivery setelah `ack_wait`, klaim ulang, hasil dipublish sekali |
 | `outage` | llama.cpp mati `OUTAGE_SECONDS`: job ditunda (attempt tidak bertambah), selesai setelah pulih |
+| `tokens` | `max_tokens` sangat kecil: tidak ada job `completed` berjawaban kosong; yang gagal masuk DLQ dengan pesan `max_tokens` |
 | `persist` | restart NATS + worker: status/hasil di KV, file hasil, dan consumer tetap utuh |
 
 Target wajib diatur lewat env `RT_HOST`, `RT_VMID`, `RT_LLAMA_CTR` (opsional lainnya: lihat docstring

@@ -88,11 +88,25 @@ class LlamaClient:
         try:
             body = resp.json()
             choice = body["choices"][0]
-            content = choice["message"]["content"]
+            message = choice["message"]
+            content = message.get("content")
+            if content is None:  # model reasoning bisa mengembalikan content=null
+                content = message["content"] = ""
             if not isinstance(content, str):
                 raise TypeError("content bukan string")
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise TransientLLMError(f"respons llama.cpp tidak valid: {exc!r}") from exc
+
+        if not content.strip():
+            if choice.get("finish_reason") == "length":
+                # Budget token habis (biasanya untuk reasoning) sebelum jawaban ditulis:
+                # mengulang dengan max_tokens yang sama akan gagal lagi → gagal permanen.
+                raise PermanentJobError(
+                    f"max_tokens ({payload.get('max_tokens')}) habis sebelum model menulis jawaban "
+                    f"(completion_tokens={(body.get('usage') or {}).get('completion_tokens')}, kemungkinan "
+                    "terpakai untuk reasoning); naikkan params.max_tokens"
+                )
+            raise TransientLLMError(f"model mengembalikan jawaban kosong (finish_reason={choice.get('finish_reason')})")
         return body
 
     async def chat(self, job: JobRequest) -> LLMResponse:

@@ -109,6 +109,15 @@ async def test_invalid_payload_goes_to_dlq(bus: Bus) -> None:
     assert bus.dlq_for(None)[0]["reason"] == "invalid_job"
 
 
+async def test_empty_answer_from_token_budget_goes_to_dlq(stack: Stack, bus: Bus) -> None:
+    await bus.publish({"job_id": "e2e-emptylen", "prompt": "EMPTYLEN", "params": {"max_tokens": 32}})
+    assert await wait_for(lambda: bus.dlq_for("e2e-emptylen"), 15)
+    letter = bus.dlq_for("e2e-emptylen")[0]
+    assert letter["reason"] == "permanent_failure" and "max_tokens (32)" in letter["error"]
+    assert stack.llama_calls("EMPTYLEN") == 1
+    assert not bus.completed_for("e2e-emptylen")
+
+
 async def test_persistent_failure_dead_letters_after_max_attempts(stack: Stack, bus: Bus) -> None:
     await bus.publish({"job_id": "e2e-fail", "prompt": "FAIL500"})
 

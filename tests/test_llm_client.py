@@ -87,3 +87,28 @@ async def test_unavailable_classification(handler, unavailable):
     with pytest.raises(TransientLLMError) as ei:
         await llm.chat(a_job())
     assert ei.value.unavailable is unavailable
+
+
+def _body(content, finish):
+    return {"model": "m", "choices": [{"message": {"role": "assistant", "content": content},
+                                       "finish_reason": finish}], "usage": {"completion_tokens": 64}}
+
+
+@pytest.mark.parametrize("content", ["", "   \n", None])
+async def test_empty_answer_when_tokens_exhausted_is_permanent(content):
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_body(content, "length")))
+    with pytest.raises(PermanentJobError, match="max_tokens"):
+        await llm.chat(a_job(max_tokens=64))
+    assert len(seen) == 1  # tidak di-retry
+
+
+async def test_empty_answer_with_stop_is_retried_then_succeeds():
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_body("" if n == 1 else "ok", "stop")))
+    resp = await llm.chat(a_job())
+    assert resp.content == "ok" and len(seen) == 2
+
+
+async def test_truncated_but_nonempty_answer_is_kept():
+    llm, _ = client_with(lambda r, n: httpx.Response(200, json=_body("jawaban terpotong", "length")))
+    resp = await llm.chat(a_job(max_tokens=8))
+    assert resp.content == "jawaban terpotong" and resp.finish_reason == "length"
