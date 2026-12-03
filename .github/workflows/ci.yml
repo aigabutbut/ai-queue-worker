@@ -100,7 +100,7 @@ jobs:
           docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_worker, ai_worker.gateway, nats, httpx, aiohttp; print(ai_worker.__version__)"
           # Konfigurasi tidak valid harus keluar dengan kode 2.
           set +e
-          docker run --rm -e MAX_PROCESSING_ATTEMPTS=9 -e METRICS_PORT=0 ai-queue-worker:ci
+          docker run --rm -e MAX_PROCESSING_ATTEMPTS=5 -e NATS_MAX_DELIVER=5 -e METRICS_PORT=0 ai-queue-worker:ci
           rc=$?
           set -e
           test "$rc" -eq 2
