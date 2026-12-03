@@ -11,7 +11,9 @@ Kontrak pesan: lihat docstring `src/agent_runner/processor.py`.
 3. `ssh-keyscan github.com > known_hosts` lalu cocokkan sidik jarinya dengan yang dipublikasikan GitHub.
 4. `mkdir -p /var/lib/agent-runner/work && docker compose up -d`.
 
-Kirim job (subject `jobs.agent.run`):
+Kirim job lewat NATS (subject `jobs.agent.run`) atau lewat HTTP gateway (port 8089, header `X-API-Key`):
+`POST /v1/runs?wait=900` dengan body yang sama, lalu `GET /v1/runs/{job_id}?wait=` untuk status/hasil.
+Body job:
 ```json
 {"job_id": "coffeetip-main-1", "repo": "aigabutbut/coffeetip", "ref": "main", "task": "test"}
 ```

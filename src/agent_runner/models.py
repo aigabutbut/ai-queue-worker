@@ -88,6 +88,7 @@ class RunResult(BaseModel):
 
 
 class RunStatus(StrEnum):
+    QUEUED = "queued"  # ditulis gateway saat menerima job
     RUNNING = "running"
     RETRY_WAIT = "retry_wait"
     COMPLETED = "completed"

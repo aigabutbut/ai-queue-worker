@@ -20,3 +20,21 @@ services:
     ports:
       - "9109:9109"
     stop_grace_period: 45s
+
+  # HTTP gateway untuk n8n: POST /v1/runs, GET /v1/runs/{id}?wait= (API key wajib: GATEWAY_API_KEY di .env)
+  gateway:
+    image: ghcr.io/aigabutbut/agent-runner:${IMAGE_TAG:-latest}
+    container_name: agent-runner-gateway
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    entrypoint: ["python", "-m", "agent_runner.gateway"]
+    ports:
+      - "8089:8089"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - runner

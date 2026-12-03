@@ -311,3 +311,73 @@ async def test_processor_dlq_publish_failure_naks(tmp_path):
     msg = FakeMsg(b"not json", subject="jobs.agent.run")
     await p.handle(msg)
     assert msg.final == "nak"
+
+
+# --------------------------------------------------------------------------- gateway
+
+@pytest.fixture
+async def rgw(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from agent_runner.gateway import RunnerGateway
+
+    s = make_settings(tmp_path, repos={"acme/app": {"url": "file:///dev/null", "profile": "node-postgres"}},
+                      gateway_api_key="kunci", gateway_max_wait=3)
+    kv, js = FakeKV(), FakeJS()
+    store = RunStateStore(kv)
+    client = TestClient(TestServer(RunnerGateway(s, store, js).app()))
+    await client.start_server()
+    yield client, store, js
+    await client.close()
+
+
+KEY = {"X-API-Key": "kunci"}
+
+
+async def test_gateway_auth_and_validation(rgw):
+    client, _, js = rgw
+    assert (await client.post("/v1/runs", json=job())).status == 401
+    assert (await client.get("/healthz")).status == 200
+    bad = await client.post("/v1/runs", json=job(repo="evil/repo"), headers=KEY)
+    assert bad.status == 400 and "tidak ada di daftar REPOS" in (await bad.json())["error"]
+    assert (await client.post("/v1/runs", json=job(ref="-x"), headers=KEY)).status == 400
+    assert js.published == []
+
+
+async def test_gateway_submit_queues_publishes_and_dedups(rgw):
+    client, store, js = rgw
+    resp = await client.post("/v1/runs", json={"repo": "acme/app", "task": "check"}, headers=KEY)
+    body = await resp.json()
+    assert resp.status == 202 and body["status"] == "queued" and body["job_id"].startswith("run-")
+    subject, payload, headers = js.published[0]
+    assert subject == "jobs.agent.run" and headers == {"Nats-Msg-Id": f"run-{body['job_id']}"}
+    assert json.loads(payload)["task"] == "check"
+    # job yang sudah selesai: POST ulang tidak publish lagi dan langsung mengembalikan hasil
+    result = RunResult(job_id="run-1", repo="acme/app", ref="main", commit="abc", task="test", passed=True,
+                       summary="ok", steps=[], duration_ms=1, attempt=1, runner_id="r")
+    await store.put("run-1", RunState(status=RunStatus.COMPLETED, runner_id="r", attempts=1, result=result))
+    done = await client.post("/v1/runs?wait=2", json=job(), headers=KEY)
+    assert done.status == 200 and (await done.json())["result"]["summary"] == "ok"
+    assert len(js.published) == 1
+
+
+async def test_gateway_get_waits_and_404(rgw):
+    import asyncio
+
+    client, store, _ = rgw
+    assert (await client.get("/v1/runs/tidak-ada", headers=KEY)).status == 404
+    await client.post("/v1/runs", json=job(), headers=KEY)
+    pending = await client.get("/v1/runs/run-1?wait=0", headers=KEY)
+    assert pending.status == 202 and (await pending.json())["status"] == "queued"
+
+    async def finish():
+        await asyncio.sleep(0.5)
+        result = RunResult(job_id="run-1", repo="acme/app", ref="main", commit="abc", task="test", passed=False,
+                           summary="merah", steps=[], duration_ms=1, attempt=1, runner_id="r")
+        await store.put("run-1", RunState(status=RunStatus.COMPLETED, runner_id="r", attempts=1, result=result))
+
+    task = asyncio.create_task(finish())
+    waited = await client.get("/v1/runs/run-1?wait=3", headers=KEY)
+    await task
+    body = await waited.json()
+    assert waited.status == 200 and body["result"]["passed"] is False

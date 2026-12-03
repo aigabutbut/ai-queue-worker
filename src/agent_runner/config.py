@@ -61,6 +61,12 @@ class RunnerSettings(BaseSettings):
     node_image: str = "node:22-alpine"
     postgres_image: str = "postgres:17-alpine"
 
+    # --- HTTP gateway (n8n / klien tanpa NATS) ----------------------------------------------
+    gateway_host: str = "0.0.0.0"
+    gateway_port: int = Field(default=8089, ge=1, le=65535)
+    gateway_api_key: SecretStr | None = None
+    gateway_max_wait: float = Field(default=1500.0, ge=0)
+
     # --- observability -----------------------------------------------------------------------
     metrics_port: int = Field(default=9109, ge=0, le=65535)
     gatus_url: str | None = None
