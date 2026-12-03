@@ -100,12 +100,14 @@ stream_sequence, original_payload, failed_at`.
 |---|---|---|
 | Kecepatan terukur | ~30 token/s | ~12,5 token/s |
 | `JOB_TIMEOUT` | 300 | 600 (titik awal, belum hasil benchmark timeout) |
-| `LLM_READ_TIMEOUT` | 240 | 540 |
+| `LLM_READ_TIMEOUT` | 290 | 540 |
 | `JOB_TIMEOUT_MAX_RETRIES` | 1 | 1 |
 | `params.max_tokens` dari agent | ≥ 1024 | ≥ 1024 |
 
-Jaga `LLM_READ_TIMEOUT` < `JOB_TIMEOUT`: permintaan non-streaming baru dibalas setelah generasi selesai,
-jadi read timeout yang terlalu kecil memutus jawaban panjang dan memicu retry HTTP. Kedua model reasoning
+Jaga `LLM_READ_TIMEOUT` sedikit di bawah `JOB_TIMEOUT`: permintaan non-streaming baru dibalas setelah generasi
+selesai, jadi read timeout yang terlalu kecil memutus jawaban panjang lalu memicu retry HTTP yang memulai generasi
+dari awal. Terukur: gpt-oss-20b ±30 token/s untuk prompt pendek, tetapi ±17 token/s dengan prompt ±4–9 ribu token
+(pemakaian agent), sehingga jawaban 3000–4000 token butuh 180–240 detik. Kedua model reasoning
 bisa menghabiskan `max_tokens` kecil untuk berpikir; di bawah ~1024 job berakhir di DLQ dengan pesan
 `max_tokens (N) habis…`.
 
