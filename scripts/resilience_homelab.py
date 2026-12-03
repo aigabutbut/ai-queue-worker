@@ -303,7 +303,7 @@ async def t_llama_outage(c: Ctx) -> None:
     out = await asyncio.to_thread(vm, f"docker stop {LLAMA_CTR}", 60)
     t_down = time.monotonic()
     log(f"   {out} dihentikan")
-    await c.publish(jid, "Sebutkan ibu kota Indonesia.", 64)
+    await c.publish(jid, "Sebutkan ibu kota Indonesia.", 1024)
     hold = OUTAGE_SECONDS
     await asyncio.sleep(hold)
     st_mid = await c.state(jid)
@@ -322,7 +322,7 @@ async def t_llama_outage(c: Ctx) -> None:
           f"status={st and st['status']} attempt={st and (st.get('result') or {}).get('attempt')} "
           f"dlq_reason={letter.get('reason')}")
     jid2 = f"{RUN}-after-outage"
-    await c.publish(jid2, "Sebutkan satu planet.", 64)
+    await c.publish(jid2, "Sebutkan satu planet.", 1024)
     st2 = await c.wait_state(jid2, ("completed", "failed"), 120)
     check("T2 job baru setelah pemulihan berjalan normal", st2 and st2["status"] == "completed", st2 and st2["status"])
 
