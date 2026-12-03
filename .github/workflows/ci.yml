@@ -122,6 +122,27 @@ jobs:
           docker compose -f docker-compose.portainer.yml config --quiet
           docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml config --quiet
 
+  n8n-node:
+    name: n8n community node
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integrations/n8n-nodes-ai-queue
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: integrations/n8n-nodes-ai-queue/package-lock.json
+      # --ignore-scripts: dependensi dev (isolated-vm) tidak perlu dikompilasi untuk build/lint/test
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+      - name: Package contents
+        run: npm pack --dry-run
+
   publish:
     name: Publish image to GHCR
     runs-on: ubuntu-latest

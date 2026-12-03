@@ -1,0 +1,60 @@
+{
+  "name": "n8n-nodes-ai-queue",
+  "version": "0.1.0",
+  "description": "n8n node for ai-queue-worker: run prompts on a local llama.cpp model through a NATS JetStream job queue with retries, DLQ and GPU-aware concurrency.",
+  "license": "MIT",
+  "homepage": "https://github.com/aigabutbut/ai-queue-worker/tree/main/integrations/n8n-nodes-ai-queue",
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "llama.cpp",
+    "llm",
+    "local-llm",
+    "nats",
+    "jetstream",
+    "queue"
+  ],
+  "author": {
+    "name": "aigabutbut",
+    "email": "aigabutbut@users.noreply.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aigabutbut/ai-queue-worker.git",
+    "directory": "integrations/n8n-nodes-ai-queue"
+  },
+  "scripts": {
+    "build": "n8n-node build",
+    "build:watch": "tsc --watch",
+    "dev": "n8n-node dev",
+    "lint": "n8n-node lint",
+    "lint:fix": "n8n-node lint --fix",
+    "prepublishOnly": "n8n-node prerelease",
+    "test": "npm run build && node --test test/*.test.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "LICENSE"
+  ],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "strict": true,
+    "credentials": [
+      "dist/credentials/AiQueueApi.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/AiQueue/AiQueue.node.js"
+    ]
+  },
+  "devDependencies": {
+    "@n8n/node-cli": "1.4.1",
+    "eslint": "9.29.0",
+    "n8n-workflow": "3.4.1",
+    "prettier": "3.6.2",
+    "typescript": "5.9.2"
+  },
+  "peerDependencies": {
+    "n8n-workflow": "*"
+  }
+}

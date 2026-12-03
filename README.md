@@ -256,7 +256,11 @@ port 8088). Gateway mem-publish ke `jobs.ai.process` dan membaca status/hasil da
 - `wait` dibatasi `GATEWAY_MAX_WAIT` (default 600 detik). Set timeout node HTTP Request sedikit di atas
   nilai `wait`.
 
-Contoh workflow siap impor: [examples/n8n-ai-job.json](examples/n8n-ai-job.json) (Manual Trigger →
+**Community node n8n:** [integrations/n8n-nodes-ai-queue](integrations/n8n-nodes-ai-queue/README.md) menyediakan
+node **AI Queue** (Run / Submit / Get) dan credential **AI Queue API**, termasuk penanganan long-poll, 503,
+idempotensi `job_id`, dan dukungan sebagai tool AI Agent. Ini cara yang disarankan untuk n8n.
+
+Tanpa community node: contoh workflow siap impor [examples/n8n-ai-job.json](examples/n8n-ai-job.json) (Manual Trigger →
 HTTP Request `POST /v1/jobs?wait=300` → ambil `result.output`). Ganti `<gateway-host>` di URL node
 HTTP Request dengan alamat host Docker. Buat credential **Header Auth** di n8n
 (`Name: X-API-Key`, `Value: <GATEWAY_API_KEY>`) lalu pilih di node HTTP Request.
