@@ -224,11 +224,12 @@ async def t_concurrency(c: Ctx) -> None:
     gpu_before = await asyncio.to_thread(gpu)
     t = asyncio.create_task(sampler())
     start = time.monotonic()
-    await asyncio.gather(*(c.publish(j, f"Jelaskan singkat konsep nomor {i} dari jaringan komputer.", 300)
+    # 1024 token: cukup untuk reasoning (gpt-oss/qwen3 thinking) + jawaban singkat.
+    await asyncio.gather(*(c.publish(j, f"Jelaskan singkat konsep nomor {i} dari jaringan komputer.", 1024)
                            for i, j in enumerate(ids)))
     await asyncio.sleep(8)
     gpu_during = await asyncio.to_thread(gpu)
-    sts = [await c.wait_state(j, ("completed", "failed"), 400) for j in ids]
+    sts = [await c.wait_state(j, ("completed", "failed"), 900) for j in ids]
     elapsed = time.monotonic() - start
     stop.set()
     await t
@@ -269,7 +270,9 @@ async def t_graceful_restart(c: Ctx) -> None:
     log("== T1a': restart worker saat job panjang berjalan (> SHUTDOWN_TIMEOUT 60s)")
     st, cancelled, took = await _restart_during(
         c, f"{RUN}-graceful-long",
-        "Tulis esai sangat panjang sekitar 2500 kata tentang sejarah komputer dari abad ke-19 sampai sekarang.", 4000)
+        "Tulis esai sangat panjang sekitar 2500 kata tentang sejarah komputer dari abad ke-19 sampai sekarang.",
+        # > SHUTDOWN_TIMEOUT di model cepat (~30 tok/s), tetap < JOB_TIMEOUT di model lambat (~12 tok/s).
+        2500)
     check("T1a' job panjang dibatalkan, dikembalikan ke antrean, lalu selesai (attempt tidak dihitung)",
           st and st["status"] == "completed" and cancelled == "1" and st["attempts"] == 1,
           f"status={st and st['status']} attempts={st and st['attempts']} dibatalkan={cancelled}x restart={took:.0f}s")
@@ -364,12 +367,14 @@ async def t_token_budget(c: Ctx) -> None:
     ]):
         jid = f"{RUN}-tokens-{i}"
         await c.publish(jid, prompt, tokens)
-        st = await c.wait_state(jid, ("completed", "failed"), 120)
+        st = await c.wait_state(jid, ("completed", "failed"), 600)
         out = ((st or {}).get("result") or {}).get("output")
         letter = (c.dlq.get(jid) or [{}])[-1]
         outcomes.append((tokens, st and st["status"], out, letter.get("error", "")))
         log(f"   max_tokens={tokens}: status={st and st['status']} output={out!r:.40} "
             f"dlq={letter.get('error', '')[:70]}")
+    unfinished = [o for o in outcomes if o[1] not in ("completed", "failed")]
+    check("T6 semua job mencapai status akhir", not unfinished, f"{len(unfinished)} belum selesai")
     bad = [o for o in outcomes if o[1] == "completed" and not (o[2] or "").strip()]
     ok_failed = all("max_tokens" in o[3] for o in outcomes if o[1] == "failed")
     check("T6 tidak ada job completed dengan jawaban kosong", not bad, f"{len(bad)} kosong")
