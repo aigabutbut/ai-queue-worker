@@ -111,9 +111,28 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 1
+      - name: Build & smoke test agent-runner image
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile.runner -t agent-runner:ci .
+          docker run --rm --entrypoint sh agent-runner:ci -c "git --version && ssh -V && docker --version"
+          # Konfigurasi tidak valid → kode 2; NATS tak terjangkau → kode 1.
+          set +e
+          docker run --rm -e MAX_ATTEMPTS=6 -e NATS_MAX_DELIVER=6 -e METRICS_PORT=0 agent-runner:ci
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          set +e
+          timeout 60 docker run --rm -e NATS_URL=nats://127.0.0.1:4999 -e NATS_CONNECT_TIMEOUT=3 -e METRICS_PORT=0 \
+            -v /var/run/docker.sock:/var/run/docker.sock agent-runner:ci
+          rc=$?
+          set -e
+          test "$rc" -eq 1
       - name: Validate compose files
         run: |
           set -euo pipefail
+          cp deploy/agent-runner/.env.example deploy/agent-runner/.env
+          docker compose -f deploy/agent-runner/docker-compose.yml config --quiet
           cp .env.example .env
           docker compose -f docker-compose.yml config --quiet
           # Portainer menulis variabel stack ke stack.env; uji dengan dan tanpa file itu.
@@ -175,3 +194,19 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - id: meta-runner
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/agent-runner
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.runner
+          push: true
+          tags: ${{ steps.meta-runner.outputs.tags }}
+          labels: ${{ steps.meta-runner.outputs.labels }}
+          cache-from: type=gha,scope=runner
+          cache-to: type=gha,mode=max,scope=runner

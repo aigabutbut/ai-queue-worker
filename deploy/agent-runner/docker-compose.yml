@@ -1,0 +1,22 @@
+# agent-runner di VM sandbox (bukan di host layanan). Lihat deploy/agent-runner/README.md.
+name: agent-runner
+services:
+  runner:
+    image: ghcr.io/aigabutbut/agent-runner:${IMAGE_TAG:-latest}
+    container_name: agent-runner
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      WORK_DIR: /var/lib/agent-runner/work
+      GIT_SSH_KEY: /run/secrets/deploy_key
+      GIT_KNOWN_HOSTS: /etc/agent-runner/known_hosts
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # path SAMA di dalam dan di luar: container job me-mount workspace lewat daemon host
+      - /var/lib/agent-runner/work:/var/lib/agent-runner/work
+      - ./deploy_key:/run/secrets/deploy_key:ro
+      - ./known_hosts:/etc/agent-runner/known_hosts:ro
+    ports:
+      - "9109:9109"
+    stop_grace_period: 45s

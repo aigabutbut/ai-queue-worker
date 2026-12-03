@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1.7
+# agent-runner: butuh git + ssh (clone repo) dan Docker CLI (container job di daemon host lewat socket).
+
+FROM python:3.12-slim AS builder
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE NOTICE ./
+COPY src ./src
+RUN pip install --upgrade pip setuptools wheel \
+ && pip install . \
+ && find /opt/venv -name '__pycache__' -prune -exec rm -rf {} + \
+ && pip uninstall -y pip setuptools wheel
+
+FROM docker:27.3.1-cli AS dockercli
+
+FROM python:3.12-slim AS runtime
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git openssh-client ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    ALIVE_FILE=/tmp/agent-runner.alive
+# Berjalan sebagai root DI DALAM container karena memegang socket Docker host (setara root di VM sandbox).
+# Container job sendiri berjalan non-root tanpa capability (lihat agent_runner/sandbox.py).
+WORKDIR /app
+EXPOSE 9109
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["sh", "-c", "test $(( $(date +%s) - $(stat -c %Y $ALIVE_FILE) )) -lt 60"]
+ENTRYPOINT ["python", "-m", "agent_runner"]

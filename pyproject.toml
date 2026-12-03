@@ -23,6 +23,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
 
 [project.scripts]
 ai-worker = "ai_worker.__main__:main"
+agent-runner = "agent_runner.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -51,4 +52,4 @@ extend-ignore = ["ASYNC109"]
 "scripts/*" = ["ASYNC110"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ai_worker", "conftest", "e2e_stack"]
+known-first-party = ["ai_worker", "agent_runner", "conftest", "e2e_stack"]
