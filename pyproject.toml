@@ -44,5 +44,9 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 # ASYNC109: signature `timeout` mengikuti API nats-py (fetch/publish).
 extend-ignore = ["ASYNC109"]
 
+[tool.ruff.lint.per-file-ignores]
+# Skrip uji ketahanan sengaja mem-polling sistem eksternal (HTTP/KV) dengan sleep.
+"scripts/*" = ["ASYNC110"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["ai_worker", "conftest", "e2e_stack"]

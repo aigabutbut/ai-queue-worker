@@ -183,6 +183,29 @@ job lebih lama dari `ack_wait` dijaga heartbeat + alert pemulihan, metrics Prome
 SIGTERM menyelesaikan job berjalan (< 10 detik), shutdown timeout → job di-nak dan diselesaikan worker
 berikutnya, dan consumer tanpa pesan menggantung.
 
+### Uji ketahanan stack yang berjalan
+
+[`scripts/resilience_homelab.py`](scripts/resilience_homelab.py) menguji deployment nyata (bukan fake) dari
+host Proxmox: Docker di VM dikendalikan lewat `qm guest exec`, job dikirim ke NATS/gateway sungguhan.
+**Destruktif** — me-restart worker, NATS, dan llama.cpp; monitoring akan mengirim alert down → pulih.
+
+```bash
+python scripts/resilience_homelab.py                       # semua skenario, ±10 menit
+OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
+```
+
+| Skenario | Yang dibuktikan |
+|---|---|
+| `dup` | duplikat `job_id` tanpa inference ulang; payload invalid & error permanen llama.cpp → DLQ tanpa retry |
+| `conc` | 6 job bersamaan: inference aktif ≤ `LLM_MAX_CONCURRENCY`, pesan in-flight ≤ `max_ack_pending` |
+| `graceful` | SIGTERM: job pendek diselesaikan dulu; job > `SHUTDOWN_TIMEOUT` dibatalkan & diulang tanpa menghitung attempt |
+| `kill` | SIGKILL: redelivery setelah `ack_wait`, klaim ulang, hasil dipublish sekali |
+| `outage` | llama.cpp mati `OUTAGE_SECONDS`: job ditunda (attempt tidak bertambah), selesai setelah pulih |
+| `persist` | restart NATS + worker: status/hasil di KV, file hasil, dan consumer tetap utuh |
+
+Target diatur lewat env `RT_*` (lihat docstring skrip; default = VM 100 homelab). Hasil terakhir
+(2026-12-03): 18/18 lulus + pemadaman llama.cpp 96 detik.
+
 ### CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) berjalan pada push ke `main` dan setiap pull request:

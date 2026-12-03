@@ -30,7 +30,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install ruff
-      - run: ruff check src tests
+      - run: ruff check src tests scripts
 
   unit:
     name: Unit tests (py${{ matrix.python-version }})
