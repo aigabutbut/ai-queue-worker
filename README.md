@@ -318,3 +318,7 @@ src/ai_worker/
 - **V2** — beberapa instance worker, concurrency sadar-resource.
 - **V3** — routing per model/GPU: subject & durable berbeda per jenis job (coding, analysis, embedding…).
 - **V4** — integrasi Scheduler, Supervisor, dan Agent Lifecycle Controller.
+
+## Lisensi
+
+[Apache License 2.0](LICENSE). Lihat juga [NOTICE](NOTICE).

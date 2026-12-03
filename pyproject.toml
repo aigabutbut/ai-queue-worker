@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "ai-queue-worker"
 version = "0.1.0"
 description = "Async NATS JetStream worker that forwards AI jobs to a local llama.cpp server"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "nats-py>=2.9,<3",
     "httpx>=0.27,<1",
