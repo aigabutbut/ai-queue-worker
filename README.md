@@ -256,6 +256,19 @@ worker tanpa informasi rute menerima `kind` apa pun.
 **Urutan rollout:** semua worker harus menjalankan versi yang menerima schema 2 **sebelum** produsen mana pun
 mengirim schema 2. Worker v2.0.0 mengirim job schema 2 ke DLQ `invalid_job`.
 
+**Backend kedua + rute tambahan di Portainer.** [deploy/portainer-heavy.yml](deploy/portainer-heavy.yml) adalah
+stack web editor untuk backend kedua (`worker-heavy` di `jobs.ai.heavy` + `gateway-heavy`) dengan service
+`worker-route` yang mati secara default. Isi `ROUTES_JSON` (tabel yang sama dengan stack utama), `DEFAULT_KIND=heavy`
+(gateway-heavy tetap mengirim job tanpa `kind` ke jalur berat), lalu `EXTRA_ROUTE=<kind>` dan
+`EXTRA_ROUTE_REPLICAS=1`. `worker-route` memakai `BACKEND_ID` stack itu, sehingga berbagi slot dengan `worker-heavy`.
+
+**Rollback ke v2.0.0** (urutan terbalik, produsen dulu): kembalikan klien ke tanpa `kind`, kosongkan `ROUTES_JSON`
+gateway, hentikan worker rute, lalu pindahkan job yang masih tertahan di `jobs.ai.kind.*` dengan
+[scripts/drain_v2_to_v1.py](scripts/drain_v2_to_v1.py) (dry-run default, `--apply` untuk memindahkan). Skrip
+membuang field v2, melewati job embedding dan job yang di KV sudah selesai, mem-publish ulang ke `--target`
+(default `jobs.ai.process`), lalu menghapus pesan asli dari stream; durable rute tidak disentuh sehingga aman diulang.
+Baru setelah itu pin worker ke v2.0.0.
+
 ## Graceful shutdown
 
 `SIGTERM`/`SIGINT` → berhenti fetch → tunggu job berjalan hingga `SHUTDOWN_TIMEOUT` → job tersisa

@@ -1,0 +1,79 @@
+# Stack Portainer untuk backend kedua ("jalur berat", mis. model besar di PC lain) + satu rute V3 tambahan.
+# Dipakai sebagai stack web editor (Stacks → Add stack → Web editor); variabel di "Environment variables"
+# (Portainer menyimpannya sebagai stack.env). Image sama dengan stack utama; hanya konfigurasi yang berbeda.
+#
+# Wajib di stack.env:
+#   IMAGE_TAG, NATS_URL, LLM_BASE_URL, LLM_MODEL, GATEWAY_API_KEY
+#   NATS_SUBJECT=jobs.ai.heavy  NATS_DURABLE=<durable jalur berat>  WORKER_ID=<id worker berat>
+#   SLOT_POOL_ENABLED=true  BACKEND_ID=<id backend>  LLM_BACKEND_SLOTS=<slot backend>
+# Routing V3 (opsional; lihat README "Routing per kind"):
+#   ROUTES_JSON=<tabel rute yang sama dengan stack utama>  DEFAULT_KIND=heavy
+#   → gateway-heavy tetap mengirim job tanpa `kind` ke jalur berat, dan menerima `kind` rute lain.
+#   EXTRA_ROUTE=<kind>  EXTRA_ROUTE_REPLICAS=1  → worker-route melayani jobs.ai.kind.<kind> di backend yang sama
+#   (BACKEND_ID sama ⇒ berbagi slot dengan worker-heavy lewat slot pool).
+services:
+  worker-heavy:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
+    environment:
+      ALIVE_FILE: /tmp/worker.alive
+    env_file:
+      - path: stack.env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 75s
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["${METRICS_HOST_PORT:-9110}:9108"]
+    security_opt: ["no-new-privileges:true"]
+    deploy: {resources: {limits: {memory: 256M}}}
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+  # Worker rute V3 tambahan (mati secara default). Subject & durable diturunkan dari EXTRA_ROUTE.
+  worker-route:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
+    environment:
+      ALIVE_FILE: /tmp/worker.alive
+      WORKER_ROUTE: ${EXTRA_ROUTE:-analysis}
+      NATS_SUBJECT: jobs.ai.kind.${EXTRA_ROUTE:-analysis}
+      NATS_DURABLE: ai-queue-worker-${EXTRA_ROUTE:-analysis}
+      WORKER_ID: ${EXTRA_ROUTE_WORKER_ID:-ai-route-worker}
+      SLOT_POOL_ENABLED: "true"
+    env_file:
+      - path: stack.env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 75s
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["${EXTRA_ROUTE_METRICS_PORT:-9111}:9108"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      replicas: ${EXTRA_ROUTE_REPLICAS:-0}
+      resources: {limits: {memory: 256M}}
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+  gateway-heavy:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
+    entrypoint: ["python", "-m", "ai_worker.gateway"]
+    env_file:
+      - path: stack.env
+        required: false
+    environment:
+      METRICS_PORT: "0"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["${GATEWAY_HOST_PORT:-8091}:8088"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt: ["no-new-privileges:true"]
+    deploy: {resources: {limits: {memory: 128M}}}
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
