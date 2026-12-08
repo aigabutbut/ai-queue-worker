@@ -24,6 +24,7 @@ from .dlq import DeadLetterPublisher
 from .errors import StartupError
 from .gate import LLMGate
 from .llm_client import LlamaClient
+from .natsauth import auth_options
 from .processor import JobProcessor
 from .registry import InstanceRegistry
 from .sinks import build_sink
@@ -166,11 +167,7 @@ class Worker:
             "reconnected_cb": on_reconnect,
             "error_cb": on_error,
         }
-        if self.s.nats_user:
-            opts["user"] = self.s.nats_user
-            opts["password"] = self.s.nats_password.get_secret_value() if self.s.nats_password else None
-        if self.s.nats_token:
-            opts["token"] = self.s.nats_token.get_secret_value()
+        opts.update(auth_options(self.s.nats_user, self.s.nats_password, self.s.nats_token))
         # nats-py mengulang koneksi awal tanpa batas (max_reconnect_attempts=-1), jadi batasi dengan
         # NATS_CONNECT_TIMEOUT dan hentikan segera jika SIGTERM/SIGINT datang sebelum terhubung.
         connect_task = asyncio.create_task(nats.connect(**opts))

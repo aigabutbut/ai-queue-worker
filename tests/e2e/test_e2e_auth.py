@@ -1,0 +1,232 @@
+"""E2E Langkah 7b: NATS dengan config dari docker-compose.nats.yml (mode auth, satu user per service).
+
+Membuktikan: anonim & kata sandi salah ditolak; worker, gateway, agent-runner, dan gateway-nya jalan dengan user
+masing-masing TANPA satu pun pelanggaran izin di log NATS; publish/operasi di luar izin ditolak; admin bebas;
+mode open menerima klien yang sudah membawa kredensial (urutan rollout aman). Jalankan: pytest -m e2e
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import nats
+import pytest
+import pytest_asyncio
+
+from e2e_stack import NATS_PASSWORDS, PROJECT_SRC, AuthStack, WorkerProc, find_nats_server, free_port, wait_for
+
+NATS_BIN = find_nats_server()
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+ROUTES = {"general": {"subject": "jobs.ai.process", "backend_id": "b1"},
+          "analysis": {"subject": "jobs.ai.kind.analysis", "backend_id": "b1"}}
+RUNNER_KEY = "runner-e2e"
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.asyncio(loop_scope="module"),
+    pytest.mark.skipif(NATS_BIN is None, reason="nats-server tidak ditemukan (set NATS_SERVER_BIN)"),
+]
+
+CREDS = {
+    "admin": ("aiq-admin", NATS_PASSWORDS["NATS_ADMIN_PASSWORD"]),
+    "worker": ("aiq-worker", NATS_PASSWORDS["NATS_WORKER_PASSWORD"]),
+    "gateway": ("aiq-gateway", NATS_PASSWORDS["NATS_GATEWAY_PASSWORD"]),
+    "runner": ("agent-runner", NATS_PASSWORDS["NATS_RUNNER_PASSWORD"]),
+    "runner_gw": ("agent-gateway", NATS_PASSWORDS["NATS_RUNNER_GATEWAY_PASSWORD"]),
+}
+
+
+def login(role: str) -> dict[str, str]:
+    user, pw = CREDS[role]
+    return {"NATS_USER": user, "NATS_PASSWORD": pw}
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory) -> AuthStack:
+    s = AuthStack(tmp_path_factory.mktemp("e2e-auth"), NATS_BIN)  # type: ignore[arg-type]
+    s.start()
+    assert "nats: mode auth" in s.nats_log, s.nats_log
+    yield s
+    s.stop()
+
+
+async def connect(stack: AuthStack, role: str | None, errors: list[str] | None = None) -> nats.NATS:
+    async def on_error(exc: Exception) -> None:
+        if errors is not None:
+            errors.append(str(exc))
+    opts: dict[str, str] = {}
+    if role:
+        user, pw = CREDS[role]
+        opts = {"user": user, "password": pw}
+    return await nats.connect(stack.nats_url, allow_reconnect=False, connect_timeout=3, error_cb=on_error,
+                              **opts)
+
+
+def runner_call(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data,
+                                 headers={"Content-Type": "application/json", "X-API-Key": RUNNER_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
+    """Worker (2 rute, slot pool) + gateway ai-queue-worker, runner + gateway agent-runner, masing-masing user-nya."""
+    procs: dict[str, WorkerProc] = {}
+    common = {"ROUTES_JSON": json.dumps(ROUTES), "BACKEND_ID": "b1", "SLOT_POOL_ENABLED": "true",
+              "KV_MAX_RESULT_BYTES": "1024"}  # hasil besar → stream, dibaca gateway lewat MSG.GET
+    procs["worker"] = stack.start_worker("auth-worker", WORKER_ID="auth-general", **common, **login("worker"))
+    procs["route"] = stack.start_worker(
+        "auth-route", WORKER_ID="auth-analysis", WORKER_ROUTE="analysis", NATS_SUBJECT="jobs.ai.kind.analysis",
+        NATS_DURABLE="auth-analysis", METRICS_PORT=str(free_port()), ALIVE_FILE=str(stack.workdir / "route.alive"),
+        **common, **login("worker"))
+    assert await procs["worker"].wait_ready(), procs["worker"].log
+    assert await procs["route"].wait_ready(), procs["route"].log
+    procs["gateway"] = stack.start_gateway("auth-gateway", **common, **login("gateway"))
+    assert await procs["gateway"].wait_ready(marker="gateway siap"), procs["gateway"].log
+
+    runner_gw_port = free_port()
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("NATS_", "GATEWAY_"))}
+    base.update(
+        PYTHONPATH=os.pathsep.join(filter(None, [str(PROJECT_SRC), os.environ.get("PYTHONPATH")])),
+        NATS_URL=stack.nats_url, RUNNER_ID="auth-runner", WORK_DIR=str(stack.workdir / "runner-work"),
+        DOCKER_BIN="/bin/false", REPOS=json.dumps({"demo/repo": {"url": f"file://{stack.workdir}/tidak-ada.git"}}),
+        MAX_ATTEMPTS="1", NATS_MAX_DELIVER="3", NATS_ACK_WAIT="10", NATS_NAK_DELAY="1", JOB_TIMEOUT="60",
+        STEP_TIMEOUT="30", METRICS_PORT="0", ALIVE_FILE=str(stack.workdir / "runner.alive"), SHUTDOWN_TIMEOUT="5",
+        GATEWAY_PORT=str(runner_gw_port), GATEWAY_API_KEY=RUNNER_KEY, NATS_CONNECT_TIMEOUT="10")
+    for name, module, marker in (("runner", "agent_runner", "agent-runner siap"),
+                                 ("runner_gw", "agent_runner.gateway", "gateway runner siap")):
+        proc = stack._spawn([sys.executable, "-m", module], f"auth-{name}.log", env={**base, **login(name)})
+        procs[name] = WorkerProc(proc, stack.workdir / f"auth-{name}.log")
+        assert await procs[name].wait_ready(marker=marker), procs[name].log
+    procs["runner_gw"].port = runner_gw_port  # type: ignore[attr-defined]
+    yield procs
+    for p in procs.values():
+        p.terminate()
+
+
+async def test_anonymous_and_wrong_password_rejected(stack: AuthStack) -> None:
+    for kw in ({}, {"user": "aiq-worker", "password": "salah-salah-salah-salah"}):
+        with pytest.raises(Exception, match=r"(?i)authorization"):
+            await nats.connect(stack.nats_url, allow_reconnect=False, connect_timeout=3, max_reconnect_attempts=0,
+                               **kw)
+
+
+async def test_services_run_with_own_users_without_violations(stack: AuthStack, services) -> None:
+    # ai-queue-worker: rute default + analysis, hasil besar lewat stream, job rusak → DLQ.
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=30",
+                                           {"job_id": "auth-chat-1", "prompt": "halo " * 400})
+    assert status == 200 and body["status"] == "completed", body
+    assert body["result"]["worker_id"] == "auth-general"
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=30",
+                                           {"schema_version": 2, "job_id": "auth-an-1", "prompt": "analisis",
+                                            "kind": "analysis"})
+    assert status == 200 and body["result"]["worker_id"] == "auth-analysis", body
+    status, body = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/auth-chat-1")
+    assert status == 200 and body["result"]["output"], body
+
+    admin = await connect(stack, "admin")
+    dlq: list[dict] = []
+
+    async def on_dlq(msg) -> None:
+        dlq.append(json.loads(msg.data))
+    await admin.subscribe("jobs.ai.dlq", cb=on_dlq)
+    await admin.jetstream().publish("jobs.ai.process", b"{bukan json")
+    assert await wait_for(lambda: len(dlq) == 1, 20), services["worker"].log
+
+    # agent-runner: run masuk lewat gateway-nya, runner memprosesnya (repo tidak ada → gagal) sampai status akhir.
+    port = services["runner_gw"].port
+    status, body = await asyncio.to_thread(runner_call, port, "POST", "/v1/runs",
+                                           {"job_id": "auth-run-1", "repo": "demo/repo"})
+    assert status in (200, 202), body
+    status, body = await asyncio.to_thread(runner_call, port, "GET", "/v1/runs/auth-run-1?wait=60")
+    assert body.get("status") in ("completed", "failed"), (body, services["runner"].log)
+    await admin.close()
+
+    assert stack.violations() == [], "\n".join(stack.violations())
+
+
+async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
+    cases = [  # (user, subject yang tidak boleh di-publish)
+        ("gateway", "jobs.ai.completed"), ("gateway", "jobs.ai.dlq"), ("gateway", "jobs.agent.run"),
+        ("worker", "jobs.ai.process"), ("worker", "jobs.agent.run"), ("worker", "$KV.AGENT_JOB_STATE.x"),
+        ("runner", "jobs.ai.process"), ("runner", "$KV.AI_JOB_STATE.x"), ("runner_gw", "jobs.ai.process"),
+        ("runner_gw", "jobs.agent.completed"),
+    ]
+    for role, subject in cases:
+        errors: list[str] = []
+        nc = await connect(stack, role, errors)
+        await nc.publish(subject, b"x")
+        await nc.flush()
+        assert await wait_for(lambda errs=errors: any("permissions violation" in e.lower() for e in errs), 3), \
+            (role, subject, errors)
+        await nc.close()
+
+
+async def test_destructive_jetstream_ops_are_admin_only(stack: AuthStack, services) -> None:
+    for role, stream in (("worker", "AI_JOBS"), ("gateway", "AI_JOBS"), ("runner", "AGENT_JOBS"),
+                         ("worker", "KV_AI_JOB_STATE"), ("runner_gw", "KV_AGENT_JOB_STATE")):
+        nc = await connect(stack, role, [])
+        js = nc.jetstream(timeout=2)
+        for op in (js.delete_stream, js.purge_stream):
+            with pytest.raises(Exception):  # noqa: B017 — izin ditolak terlihat sebagai timeout di klien
+                await op(stream)
+        await nc.close()
+    # Bucket milik sistem lain tidak bisa dibuka.
+    for role, bucket in (("worker", "AGENT_JOB_STATE"), ("runner", "AI_JOB_STATE")):
+        nc = await connect(stack, role, [])
+        with pytest.raises(Exception):  # noqa: B017
+            await nc.jetstream(timeout=2).key_value(bucket)
+        await nc.close()
+
+    admin = await connect(stack, "admin")
+    js = admin.jetstream()
+    for stream in ("AI_JOBS", "AGENT_JOBS", "KV_AI_JOB_STATE", "KV_AGENT_JOB_STATE"):
+        assert (await js.stream_info(stream)).config.name == stream
+    await admin.close()
+
+
+async def test_drain_script_logs_in_from_env(stack: AuthStack, services) -> None:
+    """Skrip operasional membaca NATS_USER/NATS_PASSWORD dari env (dry-run, tidak mengubah apa pun)."""
+    services["route"].terminate()
+    assert await services["route"].wait_exit(30) == 0, services["route"].log
+    cmd = [sys.executable, str(SCRIPTS / "drain_v2_to_v1.py"), "--url", stack.nats_url, "--kind", "analysis",
+           "--durable", "auth-analysis"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NATS_")}
+    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=60,
+                                   env={**env, **login("admin")})
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.splitlines()[-1])["event"] == "summary"
+    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode != 0 and "authorization" in proc.stderr.lower(), proc.stderr
+
+
+async def test_open_mode_accepts_clients_with_credentials(tmp_path) -> None:
+    """Urutan rollout: klien sudah membawa kredensial sementara NATS masih `open` → tetap jalan."""
+    s = AuthStack(tmp_path, NATS_BIN, mode="open")  # type: ignore[arg-type]
+    s.start()
+    try:
+        assert "nats: mode open" in s.nats_log
+        w = s.start_worker("open-worker", **login("worker"))
+        assert await w.wait_ready(), w.log
+        g = s.start_gateway("open-gateway", **login("gateway"))
+        assert await g.wait_ready(marker="gateway siap"), g.log
+        status, body = await asyncio.to_thread(s.gateway, "POST", "/v1/jobs?wait=30",
+                                               {"job_id": "open-1", "prompt": "halo"})
+        assert status == 200 and body["status"] == "completed", body
+        anon = await nats.connect(s.nats_url, allow_reconnect=False, connect_timeout=3)
+        await anon.close()
+    finally:
+        s.stop()

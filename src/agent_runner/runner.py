@@ -17,6 +17,7 @@ from nats.js.errors import BucketNotFoundError, NotFoundError
 
 from ai_worker.alerter import GatusReporter
 from ai_worker.dlq import DeadLetterPublisher
+from ai_worker.natsauth import auth_options
 from ai_worker.worker import covered
 
 from . import metrics
@@ -97,6 +98,7 @@ class Runner:
         connect = asyncio.create_task(nats.connect(
             servers=[u.strip() for u in self.s.nats_url.split(",")], name=f"agent-runner:{self.s.runner_id}",
             max_reconnect_attempts=-1, reconnect_time_wait=2,
+            **auth_options(self.s.nats_user, self.s.nats_password, self.s.nats_token),
         ))
         stop = asyncio.create_task(self.stop_event.wait())
         done, _ = await asyncio.wait({connect, stop}, timeout=self.s.nats_connect_timeout,

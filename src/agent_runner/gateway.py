@@ -29,6 +29,7 @@ from nats.js.errors import BucketNotFoundError
 from pydantic import ValidationError
 
 from ai_worker.log import setup_logging
+from ai_worker.natsauth import auth_options
 
 from .config import RunnerSettings
 from .executor import Executor, UnknownRepo
@@ -164,7 +165,9 @@ async def serve(settings: RunnerSettings) -> int:
             loop.add_signal_handler(sig, stop.set)
     nc = await asyncio.wait_for(nats.connect(servers=[u.strip() for u in settings.nats_url.split(",")],
                                              name=f"agent-runner-gateway:{settings.runner_id}",
-                                             max_reconnect_attempts=-1, reconnect_time_wait=2),
+                                             max_reconnect_attempts=-1, reconnect_time_wait=2,
+                                             **auth_options(settings.nats_user, settings.nats_password,
+                                                            settings.nats_token)),
                                 settings.nats_connect_timeout)
     js = nc.jetstream(timeout=settings.nats_publish_timeout)
     kv = None

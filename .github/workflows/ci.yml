@@ -151,6 +151,17 @@ jobs:
             | python3 -c 'import json,sys; r=json.load(sys.stdin)["services"]["worker-route"]; print(r["deploy"]["replicas"], r["environment"]["NATS_SUBJECT"])'; }
           test "$(heavy)" = "0 jobs.ai.kind.analysis"
           test "$(EXTRA_ROUTE=coding EXTRA_ROUTE_REPLICAS=1 heavy)" = "1 jobs.ai.kind.coding"
+          # NATS auth (Langkah 7b): tiap service punya user sendiri; password kosong selama mode open.
+          login() { python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; print(" ".join(n + "=" + s[n]["environment"]["NATS_USER"] + ":" + (s[n]["environment"]["NATS_PASSWORD"] or "-") for n in sys.argv[1:]))' "$@"; }
+          both() { docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml config --format json; }
+          test "$(both | login worker worker-b gateway)" = "worker=aiq-worker:- worker-b=aiq-worker:- gateway=aiq-gateway:-"
+          test "$(NATS_WORKER_PASSWORD=w NATS_GATEWAY_PASSWORD=g both | login worker gateway)" = "worker=aiq-worker:w gateway=aiq-gateway:g"
+          test "$(NATS_USER=lama NATS_PASSWORD=p both | login worker gateway)" = "worker=lama:p gateway=lama:p"
+          test "$(both | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["nats"]["environment"]["NATS_AUTH_MODE"])')" = "open"
+          test "$(IMAGE_TAG=ci NATS_WORKER_PASSWORD=w docker compose -f deploy/portainer-heavy.yml config --format json | login worker-heavy worker-route gateway-heavy)" \
+            = "worker-heavy=aiq-worker:w worker-route=aiq-worker:w gateway-heavy=aiq-gateway:-"
+          test "$(NATS_RUNNER_PASSWORD=r docker compose -f deploy/agent-runner/docker-compose.yml config --format json | login runner gateway)" \
+            = "runner=agent-runner:r gateway=agent-gateway:-"
 
   n8n-node:
     name: n8n community node

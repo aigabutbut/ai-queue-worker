@@ -82,6 +82,38 @@ class WorkerProc:
             self.proc.wait(5)
 
 
+COMPOSE_NATS = HERE.parents[1] / "docker-compose.nats.yml"
+# Kata sandi uji untuk mode auth (min. 16 karakter, sesuai pemeriksaan start.sh).
+NATS_PASSWORDS = {
+    "NATS_ADMIN_PASSWORD": "e2e-admin-0123456789",
+    "NATS_WORKER_PASSWORD": "e2e-worker-0123456789",
+    "NATS_GATEWAY_PASSWORD": "e2e-gateway-0123456789",
+    "NATS_RUNNER_PASSWORD": "e2e-runner-0123456789",
+    "NATS_RUNNER_GATEWAY_PASSWORD": "e2e-runner-gw-0123456789",
+}
+
+
+def render_nats_configs(dst: Path, port: int, http_port: int, store_dir: Path) -> Path:
+    """Tulis start.sh + nats-open.conf + nats-auth.conf dari `configs.content` docker-compose.nats.yml.
+
+    `$$` → `$` seperti interpolasi compose; port & store_dir diganti agar bisa jalan di mesin uji.
+    """
+    import yaml  # dependensi dev
+
+    configs = yaml.safe_load(COMPOSE_NATS.read_text())["configs"]
+    dst.mkdir(parents=True, exist_ok=True)
+    for name, target in (("nats-start", "start.sh"), ("nats-open", "nats-open.conf"), ("nats-auth", "nats-auth.conf")):
+        raw = configs[name]["content"]
+        if "$" in raw.replace("$$", ""):
+            raise ValueError(f"{name}: ada `$` tunggal yang akan diinterpolasi compose")
+        text = raw.replace("$$", "$")
+        if name != "nats-start":
+            text = (text.replace("port: 4222", f"port: {port}").replace("http_port: 8222", f"http_port: {http_port}")
+                    .replace('store_dir: "/data"', f'store_dir: "{store_dir}"'))
+        (dst / target).write_text(text)
+    return dst / "start.sh"
+
+
 class Stack:
     def __init__(self, workdir: Path, nats_bin: str, llama_slots: int = 1) -> None:
         self.workdir = workdir
@@ -98,12 +130,21 @@ class Stack:
     # --- infrastruktur -----------------------------------------------------
     def start(self) -> None:
         self.workdir.mkdir(parents=True, exist_ok=True)
-        self._spawn([self.nats_bin, "-js", "-sd", str(self.workdir / "jsdata"), "-a", "127.0.0.1",
-                     "-p", str(self.nats_port)], "nats.log")
+        self._start_nats()
         self._spawn([sys.executable, "-I", str(HERE / "fake_llama.py"), str(self.llama_port),
                      str(self.llama_slots)], "llama.log")
         wait_port(self.nats_port)
         wait_port(self.llama_port)
+
+    def _start_nats(self) -> None:
+        self._spawn([self.nats_bin, "-js", "-sd", str(self.workdir / "jsdata"), "-a", "127.0.0.1",
+                     "-p", str(self.nats_port)], "nats.log")
+
+    @property
+    def nats_log(self) -> str:
+        path = self.workdir / "nats.log"
+        return path.read_text() if path.exists() else ""
+
 
     def _spawn(self, cmd: list[str], log_name: str, env: dict | None = None) -> subprocess.Popen:
         with open(self.workdir / log_name, "w") as log:  # Popen menduplikasi fd-nya
@@ -216,3 +257,22 @@ class Stack:
     def metrics(self) -> str:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.metrics_port}/metrics", timeout=5) as r:
             return r.read().decode()
+
+
+class AuthStack(Stack):
+    """Stack dengan NATS dari docker-compose.nats.yml (start.sh, mode `auth` atau `open`)."""
+
+    def __init__(self, workdir: Path, nats_bin: str, mode: str = "auth", **kw) -> None:
+        super().__init__(workdir, nats_bin, **kw)
+        self.mode = mode
+        self.monitor_port = free_port()
+
+    def _start_nats(self) -> None:
+        conf_dir = self.workdir / "nats-conf"
+        start = render_nats_configs(conf_dir, self.nats_port, self.monitor_port, self.workdir / "jsdata")
+        env = {**os.environ, **NATS_PASSWORDS, "NATS_AUTH_MODE": self.mode, "NATS_CONF_DIR": str(conf_dir),
+               "PATH": os.pathsep.join([str(Path(self.nats_bin).parent), os.environ.get("PATH", "")])}
+        self._spawn(["/bin/sh", str(start)], "nats.log", env=env)
+
+    def violations(self) -> list[str]:
+        return [line for line in self.nats_log.splitlines() if "Violation" in line]

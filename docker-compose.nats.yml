@@ -2,14 +2,40 @@
 #   docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml up -d
 #   Portainer: Stack → Repository → "Additional paths": docker-compose.nats.yml
 # Set NATS_URL=nats://nats:4222 dan NATS_CREATE_STREAM_IF_MISSING=true di environment stack.
-# Port 4222 (client) dan 8222 (monitoring, untuk Gatus) dibuka ke LAN. Tanpa autentikasi:
-# batasi dengan firewall jika LAN tidak tepercaya.
+# Port 4222 (client) dan 8222 (monitoring, untuk Gatus; tanpa login) dibuka ke LAN.
+#
+# Autentikasi (NATS_AUTH_MODE):
+#   open (default) — tanpa login, sama seperti sebelumnya. Klien yang mengirim kredensial tetap diterima.
+#   auth           — wajib login; satu user per service dengan izin subject sendiri (lihat `nats-auth` di bawah).
+#                    Kata sandi diambil dari env container NATS (stack.env), bukan dari file ini:
+#                    NATS_ADMIN_PASSWORD, NATS_WORKER_PASSWORD, NATS_GATEWAY_PASSWORD,
+#                    NATS_RUNNER_PASSWORD, NATS_RUNNER_GATEWAY_PASSWORD (masing-masing min. 16 karakter;
+#                    NATS menolak start bila ada yang kosong/pendek, supaya tidak ada user berkata sandi kosong).
+#   Urutan aman: isi kata sandi di semua klien dulu (masih mode open), baru ganti ke auth. Rollback: open lagi.
+#
+# Konfigurasi ditulis inline (`configs.content`): stack Git di Portainer CE tidak bisa bind-mount file relatif
+# dari repo. `$$` = `$` literal setelah interpolasi compose (variabel di dalam config dibaca oleh nats-server).
 
 services:
   nats:
     image: nats:2.12.7-alpine
-    command: ["--name", "homelab-nats", "-js", "-sd", "/data", "-m", "8222"]
+    entrypoint: ["/bin/sh", "/etc/nats/start.sh"]
+    command: []
     restart: unless-stopped
+    environment:
+      NATS_AUTH_MODE: ${NATS_AUTH_MODE:-open}
+      NATS_ADMIN_PASSWORD: ${NATS_ADMIN_PASSWORD:-}
+      NATS_WORKER_PASSWORD: ${NATS_WORKER_PASSWORD:-}
+      NATS_GATEWAY_PASSWORD: ${NATS_GATEWAY_PASSWORD:-}
+      NATS_RUNNER_PASSWORD: ${NATS_RUNNER_PASSWORD:-}
+      NATS_RUNNER_GATEWAY_PASSWORD: ${NATS_RUNNER_GATEWAY_PASSWORD:-}
+    configs:
+      - source: nats-start
+        target: /etc/nats/start.sh
+      - source: nats-open
+        target: /etc/nats/nats-open.conf
+      - source: nats-auth
+        target: /etc/nats/nats-auth.conf
     ports:
       - "${NATS_HOST_PORT:-4222}:4222"
       - "${NATS_MONITOR_HOST_PORT:-8222}:8222"
@@ -36,6 +62,128 @@ services:
     depends_on:
       nats:
         condition: service_healthy
+
+configs:
+  nats-start:
+    content: |
+      # Pilih config sesuai NATS_AUTH_MODE; mode auth menolak start bila ada kata sandi kosong/pendek.
+      set -eu
+      mode="$${NATS_AUTH_MODE:-open}"
+      dir="$${NATS_CONF_DIR:-/etc/nats}"
+      case "$$mode" in
+        open) ;;
+        auth)
+          for v in NATS_ADMIN_PASSWORD NATS_WORKER_PASSWORD NATS_GATEWAY_PASSWORD \
+                   NATS_RUNNER_PASSWORD NATS_RUNNER_GATEWAY_PASSWORD; do
+            eval "val=\$${$$v:-}"
+            if [ "$${#val}" -lt 16 ]; then
+              echo "NATS_AUTH_MODE=auth: $$v kosong atau kurang dari 16 karakter" >&2
+              exit 2
+            fi
+          done ;;
+        *) echo "NATS_AUTH_MODE harus open atau auth, bukan '$$mode'" >&2; exit 2 ;;
+      esac
+      echo "nats: mode $$mode"
+      exec nats-server -c "$$dir/nats-$$mode.conf" "$$@"
+
+  # Sama dengan perilaku sebelum auth (dulu lewat flag: --name homelab-nats -js -sd /data -m 8222).
+  nats-open:
+    content: |
+      server_name: homelab-nats
+      port: 4222
+      http_port: 8222
+      jetstream { store_dir: "/data" }
+
+  nats-auth:
+    content: |
+      server_name: homelab-nats
+      port: 4222
+      http_port: 8222
+      jetstream { store_dir: "/data" }
+
+      # Operasi JetStream yang merusak data: hanya admin (skrip drain/uji ketahanan).
+      JS_DENY = [
+        "$$JS.API.STREAM.DELETE.>", "$$JS.API.STREAM.PURGE.>", "$$JS.API.STREAM.MSG.DELETE.>",
+        "$$JS.API.CONSUMER.DELETE.>", "$$JS.API.ACCOUNT.PURGE.>", "$$JS.API.SERVER.>", "$$JS.API.META.>",
+        "$$JS.API.STREAM.SNAPSHOT.>", "$$JS.API.STREAM.RESTORE.>", "$$JS.API.STREAM.PEER.>",
+        "$$JS.API.STREAM.LEADER.>", "$$JS.API.CONSUMER.LEADER.>"
+      ]
+
+      authorization {
+        users = [
+          { user: "aiq-admin", password: $$NATS_ADMIN_PASSWORD,
+            permissions: { publish: { allow: [">"] }, subscribe: { allow: [">"] } } }
+
+          # ai-queue-worker (semua instance & rute): hasil, DLQ, stream AI_JOBS, KV status/registry/slot.
+          { user: "aiq-worker", password: $$NATS_WORKER_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "jobs.ai.completed", "jobs.ai.dlq", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES", "$$JS.FC.>",
+                  "$$JS.API.STREAM.*.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
+                  "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
+                  "$$JS.API.CONSUMER.*.AI_JOBS", "$$JS.API.CONSUMER.*.AI_JOBS.>",
+                  "$$JS.API.CONSUMER.MSG.NEXT.AI_JOBS.>", "$$JS.API.CONSUMER.DURABLE.CREATE.AI_JOBS.>",
+                  "$$JS.ACK.AI_JOBS.>",
+                  "$$JS.API.STREAM.*.KV_AI_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AI_JOB_STATE.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_JOB_STATE", "$$JS.API.CONSUMER.*.KV_AI_JOB_STATE.>",
+                  "$$KV.AI_JOB_STATE.>",
+                  "$$JS.API.STREAM.*.KV_AI_WORKERS", "$$JS.API.DIRECT.GET.KV_AI_WORKERS.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_WORKERS", "$$JS.API.CONSUMER.*.KV_AI_WORKERS.>",
+                  "$$KV.AI_WORKERS.>",
+                  "$$JS.API.STREAM.*.KV_AI_LLM_SLOTS", "$$JS.API.DIRECT.GET.KV_AI_LLM_SLOTS.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_LLM_SLOTS", "$$JS.API.CONSUMER.*.KV_AI_LLM_SLOTS.>",
+                  "$$KV.AI_LLM_SLOTS.>"
+                ]
+                deny: $$JS_DENY
+              }
+              subscribe: { allow: ["_INBOX.>", "$$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.AI_JOBS.>"] }
+            } }
+
+          # Gateway HTTP ai-queue-worker: memasukkan job (bukan hasil/DLQ), membaca status & hasil.
+          { user: "aiq-gateway", password: $$NATS_GATEWAY_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "jobs.ai.>", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES",
+                  "$$JS.API.STREAM.INFO.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
+                  "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
+                  "$$JS.API.STREAM.INFO.KV_AI_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AI_JOB_STATE.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_JOB_STATE", "$$KV.AI_JOB_STATE.>"
+                ]
+                deny: ["jobs.ai.completed", "jobs.ai.dlq"]
+              }
+              subscribe: { allow: ["_INBOX.>"] }
+            } }
+
+          # agent-runner (VM sandbox): stream AGENT_JOBS, KV AGENT_JOB_STATE, hasil & DLQ agent.
+          { user: "agent-runner", password: $$NATS_RUNNER_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "jobs.agent.completed", "jobs.agent.dlq", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES", "$$JS.FC.>",
+                  "$$JS.API.STREAM.*.AGENT_JOBS", "$$JS.API.STREAM.MSG.GET.AGENT_JOBS",
+                  "$$JS.API.CONSUMER.*.AGENT_JOBS", "$$JS.API.CONSUMER.*.AGENT_JOBS.>",
+                  "$$JS.API.CONSUMER.MSG.NEXT.AGENT_JOBS.>", "$$JS.API.CONSUMER.DURABLE.CREATE.AGENT_JOBS.>",
+                  "$$JS.ACK.AGENT_JOBS.>",
+                  "$$JS.API.STREAM.*.KV_AGENT_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AGENT_JOB_STATE.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AGENT_JOB_STATE", "$$KV.AGENT_JOB_STATE.>"
+                ]
+                deny: $$JS_DENY
+              }
+              subscribe: { allow: ["_INBOX.>"] }
+            } }
+
+          # Gateway HTTP agent-runner: memasukkan run, membaca status.
+          { user: "agent-gateway", password: $$NATS_RUNNER_GATEWAY_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "jobs.agent.run", "$$JS.API.INFO", "$$JS.API.STREAM.INFO.AGENT_JOBS",
+                  "$$JS.API.STREAM.INFO.KV_AGENT_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AGENT_JOB_STATE.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AGENT_JOB_STATE", "$$KV.AGENT_JOB_STATE.>"
+                ]
+              }
+              subscribe: { allow: ["_INBOX.>"] }
+            } }
+        ]
+      }
 
 volumes:
   nats-data:

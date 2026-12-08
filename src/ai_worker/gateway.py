@@ -38,6 +38,7 @@ from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
 from .models import V2_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .natsauth import auth_options
 from .sinks import JetStreamPublisher
 from .state import JobStateStore
 
@@ -242,11 +243,7 @@ async def _connect(settings: Settings, stop: asyncio.Event):
     servers = [u.strip() for u in settings.nats_url.split(",")]
     opts: dict[str, Any] = {"servers": servers, "name": f"ai-queue-gateway:{settings.worker_id}",
                             "max_reconnect_attempts": -1, "reconnect_time_wait": 2}
-    if settings.nats_user:
-        opts["user"] = settings.nats_user
-        opts["password"] = settings.nats_password.get_secret_value() if settings.nats_password else None
-    if settings.nats_token:
-        opts["token"] = settings.nats_token.get_secret_value()
+    opts.update(auth_options(settings.nats_user, settings.nats_password, settings.nats_token))
     nc = await asyncio.wait_for(nats.connect(**opts), settings.nats_connect_timeout)
     js = nc.jetstream(timeout=settings.nats_publish_timeout)
     # Bucket KV dibuat oleh worker; tunggu sampai tersedia.
