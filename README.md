@@ -319,6 +319,37 @@ Belum punya NATS? Tambahkan `docker-compose.nats.yml` di **Additional paths** st
 JetStream (volume `ai-queue-worker-nats-data`, port 4222 + monitoring 8222), lalu set
 `NATS_URL=nats://nats:4222` dan `NATS_CREATE_STREAM_IF_MISSING=true`.
 
+#### Login NATS (opsional, `NATS_AUTH_MODE`)
+
+`docker-compose.nats.yml` punya dua mode: `open` (default, tanpa login seperti sebelumnya) dan `auth` (wajib
+login, satu user per service dengan izin subject sendiri). Kata sandi diambil dari env stack, bukan dari repo;
+pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 16 karakter
+(`openssl rand -hex 24`).
+
+| User | Env kata sandi (stack NATS) | Dipakai oleh | Boleh publish | Tidak boleh |
+|---|---|---|---|---|
+| `aiq-admin` | `NATS_ADMIN_PASSWORD` | skrip operasional (`drain_v2_to_v1.py`, `resilience_homelab.py`, `publish_job.py`) | semua | — |
+| `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
+| `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE` | `jobs.ai.completed`, `jobs.ai.dlq`, hapus/purge |
+| `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE` | `jobs.ai.>`, KV milik worker, hapus/purge |
+| `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE` | hasil/DLQ, `jobs.ai.>` |
+
+Klien membaca `NATS_USER` + `NATS_PASSWORD` (atau `NATS_TOKEN`); user + password hanya dikirim bila password
+terisi. Compose sudah mengisi `NATS_USER` per service; cukup isi kata sandinya:
+`NATS_WORKER_PASSWORD` / `NATS_GATEWAY_PASSWORD` (stack worker, termasuk `deploy/portainer-heavy.yml`) dan
+`NATS_RUNNER_PASSWORD` / `NATS_RUNNER_GATEWAY_PASSWORD` (`deploy/agent-runner/.env`). `NATS_USER` /
+`NATS_PASSWORD` lama tetap dipakai sebagai cadangan. Port monitoring 8222 (Gatus) tetap tanpa login.
+
+Urutan aktivasi tanpa downtime:
+1. Deploy versi ini dengan `NATS_AUTH_MODE=open` (perilaku sama; NATS menerima klien yang membawa kredensial).
+2. Isi kata sandi di **semua** klien (setiap stack worker dan agent-runner), redeploy, pastikan semua tersambung
+   (`/connz` di port 8222).
+3. Isi kelima kata sandi di stack NATS dan set `NATS_AUTH_MODE=auth`, redeploy NATS. Klien tersambung ulang
+   sendiri.
+4. Cek log NATS: tidak boleh ada `Permissions Violation` / `Authorization Violation`.
+
+Rollback: `NATS_AUTH_MODE=open` dan redeploy NATS; kata sandi di klien boleh tetap terisi.
+
 Jika NATS atau llama.cpp berjalan sebagai container di network Docker lain pada host yang sama, aktifkan
 blok `networks` di `docker-compose.portainer.yml` dan gunakan nama container-nya di `NATS_URL` /
 `LLM_BASE_URL`. llama.cpp yang berjalan langsung di host VM dapat diakses lewat
@@ -492,6 +523,7 @@ src/ai_worker/
   heartbeat.py   in_progress() berkala
   metrics.py     Prometheus
   log.py         JSON logging + konteks per task
+  natsauth.py    opsi login NATS (dipakai juga agent-runner)
 ```
 
 ## Roadmap

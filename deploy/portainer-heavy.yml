@@ -11,11 +11,16 @@
 #   → gateway-heavy tetap mengirim job tanpa `kind` ke jalur berat, dan menerima `kind` rute lain.
 #   EXTRA_ROUTE=<kind>  EXTRA_ROUTE_REPLICAS=1  → worker-route melayani jobs.ai.kind.<kind> di backend yang sama
 #   (BACKEND_ID sama ⇒ berbagi slot dengan worker-heavy lewat slot pool).
+# Login NATS (bila NATS stack utama memakai NATS_AUTH_MODE=auth): NATS_WORKER_PASSWORD dan NATS_GATEWAY_PASSWORD,
+#   nilainya sama dengan di stack utama.
 services:
   worker-heavy:
     image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
     environment:
       ALIVE_FILE: /tmp/worker.alive
+      # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).
+      NATS_USER: ${NATS_WORKER_USER:-${NATS_USER:-aiq-worker}}
+      NATS_PASSWORD: ${NATS_WORKER_PASSWORD:-${NATS_PASSWORD:-}}
     env_file:
       - path: stack.env
         required: false
@@ -39,6 +44,9 @@ services:
       NATS_DURABLE: ai-queue-worker-${EXTRA_ROUTE:-analysis}
       WORKER_ID: ${EXTRA_ROUTE_WORKER_ID:-ai-route-worker}
       SLOT_POOL_ENABLED: "true"
+      # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).
+      NATS_USER: ${NATS_WORKER_USER:-${NATS_USER:-aiq-worker}}
+      NATS_PASSWORD: ${NATS_WORKER_PASSWORD:-${NATS_PASSWORD:-}}
     env_file:
       - path: stack.env
         required: false
@@ -62,6 +70,8 @@ services:
         required: false
     environment:
       METRICS_PORT: "0"
+      NATS_USER: ${NATS_GATEWAY_USER:-${NATS_USER:-aiq-gateway}}
+      NATS_PASSWORD: ${NATS_GATEWAY_PASSWORD:-${NATS_PASSWORD:-}}
     init: true
     restart: unless-stopped
     stop_grace_period: 15s

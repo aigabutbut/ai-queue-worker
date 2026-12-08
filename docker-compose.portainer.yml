@@ -17,6 +17,9 @@ services:
     environment:
       OUTPUT_DIR: /data/results
       ALIVE_FILE: /tmp/worker.alive
+      # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).
+      NATS_USER: ${NATS_WORKER_USER:-${NATS_USER:-aiq-worker}}
+      NATS_PASSWORD: ${NATS_WORKER_PASSWORD:-${NATS_PASSWORD:-}}
     init: true                      # tini sebagai PID 1, meneruskan SIGTERM
     restart: unless-stopped
     stop_signal: SIGTERM
@@ -60,6 +63,9 @@ services:
       SLOT_POOL_ENABLED: "true"
       OUTPUT_DIR: /data/results
       ALIVE_FILE: /tmp/worker.alive
+      # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).
+      NATS_USER: ${NATS_WORKER_USER:-${NATS_USER:-aiq-worker}}
+      NATS_PASSWORD: ${NATS_WORKER_PASSWORD:-${NATS_PASSWORD:-}}
     init: true
     restart: unless-stopped
     stop_signal: SIGTERM
@@ -96,6 +102,8 @@ services:
         required: false
     environment:
       METRICS_PORT: "0"
+      NATS_USER: ${NATS_GATEWAY_USER:-${NATS_USER:-aiq-gateway}}
+      NATS_PASSWORD: ${NATS_GATEWAY_PASSWORD:-${NATS_PASSWORD:-}}
     init: true
     restart: unless-stopped
     stop_grace_period: 15s

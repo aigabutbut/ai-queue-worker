@@ -15,6 +15,13 @@ import uuid
 import nats
 
 
+def nats_auth() -> dict:
+    """Login NATS dari env: NATS_USER + NATS_PASSWORD (keduanya tidak kosong) atau NATS_TOKEN."""
+    user, pw, tok = os.environ.get("NATS_USER"), os.environ.get("NATS_PASSWORD"), os.environ.get("NATS_TOKEN")
+    opts = {"user": user, "password": pw} if user and pw else {}
+    return {**opts, "token": tok} if tok else opts
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("NATS_URL", "nats://localhost:4222"))
@@ -32,7 +39,9 @@ async def main() -> None:
     if args.system:
         payload["system_prompt"] = args.system
 
-    nc = await nats.connect(args.url)
+    # Sekali jalan: gagal cepat (mis. login ditolak) daripada mencoba ulang terus.
+    nc = await nats.connect(args.url, connect_timeout=10, max_reconnect_attempts=3, reconnect_time_wait=1,
+                            **nats_auth())
     js = nc.jetstream()
     done = asyncio.Event()
     if args.wait:

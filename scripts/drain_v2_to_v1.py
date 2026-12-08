@@ -33,6 +33,12 @@ from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 from nats.js.errors import KeyNotFoundError
 
 V2_FIELDS = ("kind", "task", "input")
+def nats_auth() -> dict:
+    """Login NATS dari env: NATS_USER + NATS_PASSWORD (keduanya tidak kosong) atau NATS_TOKEN."""
+    user, pw, tok = os.environ.get("NATS_USER"), os.environ.get("NATS_PASSWORD"), os.environ.get("NATS_TOKEN")
+    opts = {"user": user, "password": pw} if user and pw else {}
+    return {**opts, "token": tok} if tok else opts
+
 
 
 class PreconditionError(RuntimeError):
@@ -150,7 +156,9 @@ async def main() -> int:
         print("--target harus subject v1 (jobs.ai.process / jobs.ai.heavy)", file=sys.stderr)
         return 2
 
-    nc = await nats.connect(args.url)
+    # Sekali jalan: gagal cepat (mis. login ditolak) daripada mencoba ulang terus.
+    nc = await nats.connect(args.url, connect_timeout=10, max_reconnect_attempts=3, reconnect_time_wait=1,
+                            **nats_auth())
     try:
         counts = await drain(nc.jetstream(), stream=args.stream, kind=args.kind, durable=args.durable,
                              subject=subject, target=args.target, apply=args.apply, kv_bucket=args.kv_bucket)

@@ -11,6 +11,9 @@ services:
       WORK_DIR: /var/lib/agent-runner/work
       GIT_SSH_KEY: /run/secrets/deploy_key
       GIT_KNOWN_HOSTS: /etc/agent-runner/known_hosts
+      # Login NATS (mode auth): NATS_RUNNER_PASSWORD di .env. Kosong = tanpa login.
+      NATS_USER: ${NATS_RUNNER_USER:-${NATS_USER:-agent-runner}}
+      NATS_PASSWORD: ${NATS_RUNNER_PASSWORD:-${NATS_PASSWORD:-}}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # path SAMA di dalam dan di luar: container job me-mount workspace lewat daemon host
@@ -29,6 +32,9 @@ services:
     init: true
     env_file: .env
     entrypoint: ["python", "-m", "agent_runner.gateway"]
+    environment:
+      NATS_USER: ${NATS_RUNNER_GATEWAY_USER:-${NATS_USER:-agent-gateway}}
+      NATS_PASSWORD: ${NATS_RUNNER_GATEWAY_PASSWORD:-${NATS_PASSWORD:-}}
     ports:
       - "8089:8089"
     healthcheck:

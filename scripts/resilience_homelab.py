@@ -46,6 +46,14 @@ import urllib.request
 import nats
 from nats.js.errors import KeyNotFoundError
 
+
+def nats_auth() -> dict:
+    """Login NATS dari env: NATS_USER + NATS_PASSWORD (keduanya tidak kosong) atau NATS_TOKEN."""
+    user, pw, tok = os.environ.get("NATS_USER"), os.environ.get("NATS_PASSWORD"), os.environ.get("NATS_TOKEN")
+    opts = {"user": user, "password": pw} if user and pw else {}
+    return {**opts, "token": tok} if tok else opts
+
+
 _missing = [k for k in ("RT_HOST", "RT_VMID", "RT_LLAMA_CTR") if not os.environ.get(k)]
 if _missing:
     sys.exit(f"set env {', '.join(_missing)} (lihat docstring)")
@@ -136,7 +144,8 @@ class Ctx:
         self.dlq: dict[str, list[dict]] = {}
 
     async def setup(self) -> None:
-        self.nc = await nats.connect(NATS_URL, max_reconnect_attempts=-1, reconnect_time_wait=1)
+        self.nc = await nats.connect(NATS_URL, max_reconnect_attempts=-1, reconnect_time_wait=1,
+                                     **nats_auth())
         self.js = self.nc.jetstream()
         self.kv = await self.js.key_value("AI_JOB_STATE")
 

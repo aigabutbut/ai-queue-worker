@@ -25,6 +25,9 @@ class RunnerSettings(BaseSettings):
 
     # --- NATS (stream & KV milik runner sendiri; dibuat bila belum ada) ------------------
     nats_url: str = "nats://localhost:4222"
+    nats_user: str | None = None
+    nats_password: SecretStr | None = None
+    nats_token: SecretStr | None = None
     nats_stream: str = "AGENT_JOBS"
     nats_stream_subjects: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["jobs.agent.>"])
     nats_subject: str = "jobs.agent.run"
