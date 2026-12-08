@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     # llama.cpp mengembalikan 503 saat memuat model → job ditunda tanpa menghitung percobaan. Proxy cloud memakai
     # 503 untuk "upstream gagal"; set false agar 503 menjadi error transient biasa (dihitung, backoff, gate tetap).
     llm_503_is_loading: bool = True
+    # Panggil /v1/chat/completions dengan stream (SSE) lalu gabungkan di worker. Wajib untuk 9router 0.5.128: klien
+    # non-stream membuat combo mencoba semua tingkat (semua ditagih) dan badan JSON berekor `data: [DONE]`.
+    # Bonus: koneksi putus (timeout/cancel) langsung menghentikan generate di backend. Embedding tidak terpengaruh.
+    llm_stream: bool = False
     # Jenis backend worker ini. Harus sama dengan `provider` rute WORKER_ROUTE (gagal start bila beda), sehingga
     # worker ke proxy cloud tidak bisa melayani rute lokal (atau sebaliknya) karena salah konfigurasi.
     llm_provider: Literal["local", "cloud"] = "local"

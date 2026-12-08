@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,17 +76,22 @@ class LlamaClient:
     def build_payload(self, job: JobRequest) -> dict[str, Any]:
         params = job.params.model_dump(exclude_none=True)
         params.setdefault("max_tokens", self._s.llm_default_max_tokens)
-        return {
+        payload: dict[str, Any] = {
             "model": job.model or self._s.llm_model,
             "messages": job.chat_messages(),
-            "stream": False,
+            "stream": self._s.llm_stream,
             **params,
         }
+        if self._s.llm_stream:
+            payload["stream_options"] = {"include_usage": True}
+        return payload
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> httpx.Response:
-        """POST + pemetaan error transport/HTTP yang sama untuk chat dan embedding."""
+    @staticmethod
+    @asynccontextmanager
+    async def _transport_errors() -> AsyncIterator[None]:
+        """Pemetaan error transport httpx → TransientLLMError (dipakai juga saat membaca stream)."""
         try:
-            resp = await self._client.post(path, json=payload)
+            yield
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             raise TransientLLMError(f"llama.cpp tidak bisa dihubungi: {exc!r}", unavailable=True) from exc
         except httpx.TimeoutException as exc:
@@ -91,6 +99,14 @@ class LlamaClient:
         except httpx.TransportError as exc:
             raise TransientLLMError(f"koneksi ke llama.cpp gagal: {exc!r}") from exc
 
+    async def _post(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+        """POST + pemetaan error transport/HTTP yang sama untuk chat dan embedding."""
+        async with self._transport_errors():
+            resp = await self._client.post(path, json=payload)
+        self._raise_for_status(resp)
+        return resp
+
+    def _raise_for_status(self, resp: httpx.Response) -> None:
         if resp.status_code in RETRYABLE_STATUS:
             raise TransientLLMError(
                 f"llama.cpp HTTP {resp.status_code}: {resp.text[:200]}", retry_after=_retry_after(resp),
@@ -99,12 +115,67 @@ class LlamaClient:
             )
         if resp.status_code >= 400:
             raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}")
-        return resp
+
+    async def _post_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST stream (SSE) lalu gabungkan chunk menjadi body bentuk non-stream (`choices[0].message`)."""
+        async with self._transport_errors(), self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                self._raise_for_status(resp)
+            return await self._collect_sse(resp)
+
+    @staticmethod
+    async def _collect_sse(resp: httpx.Response) -> dict[str, Any]:
+        parts: list[str] = []
+        body: dict[str, Any] = {}
+        finish_reason = None
+        done = False
+        async for line in resp.aiter_lines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue  # komentar keep-alive (`: ...`), `event:`, baris kosong
+            data = line[5:].strip()
+            if data == "[DONE]":
+                done = True
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError as exc:
+                raise TransientLLMError(f"chunk stream tidak valid: {data[:200]!r}") from exc
+            if not isinstance(chunk, dict):
+                raise TransientLLMError(f"chunk stream bukan objek: {data[:200]!r}")
+            if chunk.get("error"):
+                raise TransientLLMError(f"backend mengirim error di tengah stream: {str(chunk['error'])[:300]}")
+            for key in ("id", "model", "provider", "system_fingerprint"):
+                if chunk.get(key) is not None:
+                    body[key] = chunk[key]
+            if chunk.get("usage"):
+                body["usage"] = chunk["usage"]
+            for choice in chunk.get("choices") or []:
+                if choice.get("index", 0) != 0:
+                    continue
+                piece = (choice.get("delta") or {}).get("content")
+                if isinstance(piece, str):
+                    parts.append(piece)
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
+        if not done and finish_reason is None:
+            raise TransientLLMError("stream terputus sebelum selesai (tanpa finish_reason / [DONE])")
+        body["choices"] = [{"index": 0, "finish_reason": finish_reason,
+                            "message": {"role": "assistant", "content": "".join(parts)}}]
+        body["object"] = "chat.completion"
+        return body
 
     async def _call_once(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = await self._post("/v1/chat/completions", payload)
+        if payload.get("stream"):
+            body = await self._post_stream(payload)
+        else:
+            resp = await self._post("/v1/chat/completions", payload)
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise TransientLLMError(f"respons llama.cpp tidak valid: {exc!r}") from exc
         try:
-            body = resp.json()
             choice = body["choices"][0]
             message = choice["message"]
             content = message.get("content")

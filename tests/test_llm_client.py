@@ -134,3 +134,89 @@ async def test_503_is_plain_transient_when_not_loading():
     with pytest.raises(TransientLLMError) as ei:
         await llm.chat(a_job())
     assert ei.value.unavailable is False and len(seen) == 2
+
+
+# ----------------------------------------------------------------- LLM_STREAM (proxy cloud, 9router)
+def sse(*events: str) -> bytes:
+    return "".join(f"{e}\n\n" for e in events).encode()
+
+
+def chunk(content=None, finish=None, **extra) -> str:
+    delta = {"content": content} if content is not None else {}
+    body = {"model": "deepseek/v4-flash", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra}
+    return "data: " + json.dumps(body)
+
+
+USAGE = {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23, "cost": 0.00001}
+
+
+async def test_stream_aggregates_chunks_and_usage():
+    events = sse(": OPENROUTER PROCESSING", chunk("Bi", provider="Cohere"), chunk("ru"), chunk(finish="stop"),
+                 'data: {"choices": [], "usage": ' + json.dumps(USAGE) + "}", "data: [DONE]")
+    llm, seen = client_with(lambda r, n: httpx.Response(200, content=events,
+                                                        headers={"content-type": "text/event-stream"}),
+                            llm_stream=True)
+    resp = await llm.chat(a_job())
+    assert resp.content == "Biru" and resp.finish_reason == "stop" and resp.model == "deepseek/v4-flash"
+    assert resp.usage == USAGE and resp.raw["provider"] == "Cohere"
+    body = json.loads(seen[0].content)
+    assert body["stream"] is True and body["stream_options"] == {"include_usage": True}
+
+
+async def test_stream_off_by_default_payload():
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=OK_BODY))
+    await llm.chat(a_job())
+    body = json.loads(seen[0].content)
+    assert body["stream"] is False and "stream_options" not in body
+
+
+async def test_stream_finish_without_done_marker_is_ok():
+    llm, _ = client_with(lambda r, n: httpx.Response(200, content=sse(chunk("ok", finish="stop"))), llm_stream=True)
+    assert (await llm.chat(a_job())).content == "ok"
+
+
+async def test_stream_503_is_retried():
+    ok = sse(chunk("ok", finish="stop"), "data: [DONE]")
+    llm, seen = client_with(
+        lambda r, n: httpx.Response(503, text="busy") if n == 1 else httpx.Response(200, content=ok), llm_stream=True)
+    resp = await llm.chat(a_job())
+    assert resp.attempts == 2 and len(seen) == 2
+
+
+async def test_stream_4xx_is_permanent():
+    llm, seen = client_with(lambda r, n: httpx.Response(400, text="bad request"), llm_stream=True)
+    with pytest.raises(PermanentJobError, match="400"):
+        await llm.chat(a_job())
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("events,msg", [
+    (sse(chunk("setengah")), "terputus"),
+    (sse(chunk("x"), 'data: {"error": {"message": "upstream rusak"}}'), "upstream rusak"),
+    (sse("data: {bukan json"), "tidak valid"),
+])
+async def test_stream_broken_is_transient(events, msg):
+    llm, seen = client_with(lambda r, n: httpx.Response(200, content=events), llm_stream=True, llm_max_retries=1)
+    with pytest.raises(TransientLLMError, match=msg):
+        await llm.chat(a_job())
+    assert len(seen) == 2
+
+
+async def test_stream_empty_answer_with_length_is_permanent():
+    llm, _ = client_with(lambda r, n: httpx.Response(200, content=sse(chunk(finish="length"), "data: [DONE]")),
+                         llm_stream=True)
+    with pytest.raises(PermanentJobError, match="max_tokens"):
+        await llm.chat(a_job())
+
+
+class _TimeoutMidStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield (chunk("awal") + "\n\n").encode()
+        raise httpx.ReadTimeout("lambat")
+
+
+async def test_stream_read_timeout_mid_stream_is_transient():
+    llm, _ = client_with(lambda r, n: httpx.Response(200, stream=_TimeoutMidStream()), llm_stream=True,
+                         llm_max_retries=0)
+    with pytest.raises(TransientLLMError, match="timeout"):
+        await llm.chat(a_job())

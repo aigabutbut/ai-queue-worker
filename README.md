@@ -220,6 +220,7 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `LLM_BACKEND_SLOTS` | kosong | kapasitas backend; kosong = `GET /slots`, lalu 1 |
 | `LLM_HEALTH_PATH` | `/health` | path health backend (gate dibuka hanya oleh 200) |
 | `LLM_503_IS_LOADING` | `true` | 503 = backend memuat model (ditunda, tidak dihitung); `false` untuk proxy cloud |
+| `LLM_STREAM` | `false` | `true`: chat dipanggil dengan stream (SSE) dan digabung di worker; wajib untuk 9router |
 | `SLOT_LEASE_SECONDS` | max(30, 3 × `NATS_ACK_WAIT`/4) | harus ≥ 2 × interval heartbeat |
 | `SLOT_POLL_INTERVAL` | `1` | jeda (+ jitter 0–50%) saat semua slot penuh |
 | `SLOT_FETCH_TIMEOUT` | `0.1` | timeout `fetch(batch=1)` saat memegang slot |
@@ -320,8 +321,16 @@ menganggap HTTP 503 sebagai "model sedang dimuat" (job ditunda tanpa menghitung 
 | `LLM_HEALTH_PATH` | `/health` | path health proxy, mis. `/api/health` |
 | `LLM_503_IS_LOADING` | `true` | `false`: 503 = upstream gagal → error transient biasa (dihitung, backoff), gate tetap terbuka |
 | `LLM_BACKEND_SLOTS` | kosong | **wajib diisi** (proxy tidak punya `GET /slots`) |
+| `LLM_STREAM` | `false` | `true` untuk 9router (lihat di bawah) |
 
 `ROUTE_SUBJECT` di `portainer-route.yml` mengganti subject default `jobs.ai.kind.<ROUTE>`.
+
+**`LLM_STREAM=true`.** Worker meminta `stream: true` + `stream_options.include_usage`, membaca SSE, lalu
+menggabungkannya menjadi bentuk respons non-stream. Validasi lain tetap sama (jawaban kosong, `finish_reason`,
+retry, 4xx permanen). Stream yang berhenti tanpa `finish_reason`/`[DONE]` atau chunk `error` dianggap gagal
+sementara (diulang). Alasan untuk 9router 0.5.128: klien non-stream membuat combo menganggap setiap tingkat
+"kosong" sehingga semua tingkat dipanggil (dan ditagih) dan badan JSON diberi ekor `data: [DONE]`. Catatan:
+`usage.cost` hanya ada bila backend mengirim chunk usage di akhir stream. Task embedding tidak terpengaruh.
 
 **Rollback ke v2.0.0** (urutan terbalik, produsen dulu): kembalikan klien ke tanpa `kind`, kosongkan `ROUTES_JSON`
 gateway, hentikan worker rute, lalu pindahkan job yang masih tertahan di `jobs.ai.kind.*` dengan
