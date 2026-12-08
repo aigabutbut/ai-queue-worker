@@ -12,7 +12,7 @@ from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 from ai_worker.alerter import TelegramAlerter
 from ai_worker.config import Settings
 from ai_worker.dlq import DeadLetterPublisher
-from ai_worker.llm_client import LLMResponse
+from ai_worker.llm_client import EmbeddingResponse, LLMResponse
 from ai_worker.processor import JobProcessor
 from ai_worker.sinks import FileSink, MultiSink, NatsSink
 from ai_worker.state import JobStateStore
@@ -131,6 +131,11 @@ class FakeJS:
         self.published.append((subject, payload, headers))
         return SimpleNamespace(seq=len(self.published), duplicate=False)
 
+    async def get_msg(self, stream: str, seq: int):
+        if not 1 <= seq <= len(self.published):
+            raise KeyError(f"no message {seq} in {stream}")
+        return SimpleNamespace(data=self.published[seq - 1][1])
+
     def on(self, subject: str) -> list[dict]:
         return [json.loads(p) for s, p, _ in self.published if s == subject]
 
@@ -154,6 +159,20 @@ class FakeLLM:
         if callable(b):
             return await b()
         return b
+
+    async def embeddings(self, job) -> EmbeddingResponse:
+        self.calls += 1
+        b = self.behaviours.pop(0) if self.behaviours else embed_response(len(job.input or []))
+        if isinstance(b, BaseException):
+            raise b
+        if callable(b):
+            return await b()
+        return b
+
+
+def embed_response(n: int = 2, dim: int = 4) -> EmbeddingResponse:
+    return EmbeddingResponse(vectors=[[float(i) + j / 10 for j in range(dim)] for i in range(n)],
+                             model="embed-model", usage={"prompt_tokens": n}, attempts=1)
 
 
 def ok_response(text: str = "halo") -> LLMResponse:
@@ -180,7 +199,7 @@ def make_harness(settings):
         kv, fjs, llm = FakeKV(), js or FakeJS(), FakeLLM(*behaviours)
         alerter = TelegramAlerter(s)
         store = JobStateStore(kv)
-        sink = MultiSink([FileSink(s.output_dir), NatsSink(fjs, s.nats_completed_subject, 1)])
+        sink = MultiSink([FileSink(s.output_dir), NatsSink(fjs, s.nats_completed_subject, 1, stream=s.nats_stream)])
         proc = JobProcessor(s, store=store, llm=llm, sink=sink,
                             dlq=DeadLetterPublisher(fjs, s.nats_dlq_subject, 1),
                             alerter=alerter, llm_semaphore=semaphore, slot_pool=slot_pool,

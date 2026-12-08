@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     llm_max_concurrency: int = Field(default=1, ge=1, le=64)
     max_payload_bytes: int = Field(default=256 * 1024, ge=1024)
     kv_max_result_bytes: int = Field(default=512 * 1024, ge=1024)
+    # Job embedding (task=embedding): batas jumlah teks per job dan panjang tiap teks.
+    embed_max_inputs: int = Field(default=256, ge=1, le=256)
+    embed_max_input_chars: int = Field(default=8192, ge=1)
 
     # --- llama.cpp ---------------------------------------------------------
     llm_base_url: str = "http://host.docker.internal:8080"

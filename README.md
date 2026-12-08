@@ -56,11 +56,24 @@ Producer/agents ──► NATS JetStream (AI_JOBS, durable pull consumer)
 - Ukuran payload ≤ `MAX_PAYLOAD_BYTES`.
 - **Schema 2 (V3)** menambah `kind` (nama rute, lihat [Rute & jenis job](#rute--jenis-job)), `task`
   (`chat` | `embedding`, kosong = chat), dan `input` (daftar teks, maks. 256, hanya untuk `embedding`). Field ini
-  hanya sah dengan `"schema_version": 2`; job v1 yang memuatnya ditolak. Task `embedding` saat ini masuk DLQ
-  `unsupported_task` (dukungan menyusul).
+  hanya sah dengan `"schema_version": 2`; job v1 yang memuatnya ditolak.
+- **Embedding:** `{"schema_version": 2, "job_id": "...", "task": "embedding", "input": ["teks 1", "teks 2"]}`
+  memanggil `POST {LLM_BASE_URL}/v1/embeddings` (llama-server `--embedding` dengan `--pooling` selain `none`),
+  dengan retry, error, dan gate yang sama dengan chat. Batas: `EMBED_MAX_INPUTS` (default 256) teks per job dan
+  `EMBED_MAX_INPUT_CHARS` (default 8192) per teks; lebih dari itu → DLQ `invalid_job`.
 
-**Hasil** (`jobs.ai.completed` dan `OUTPUT_DIR/<job_id>.json`): `job_id, status, output, model,
-finish_reason, usage, attempt, llm_attempts, duration_ms, worker_id, completed_at, metadata`.
+**Hasil** (`jobs.ai.completed` dan `OUTPUT_DIR/<job_id>.json`): `job_id, status, output, output_type, model,
+finish_reason, usage, attempt, llm_attempts, duration_ms, worker_id, completed_at, metadata`. Hasil embedding:
+`schema_version: 2`, `output_type: "embedding"`, `output: ""`, `embedding` (satu vektor per teks `input`, urutan
+sama), dan `dim`.
+
+**Hasil besar** (JSON status + hasil > `KV_MAX_RESULT_BYTES`, mis. embedding banyak teks): urutannya **sink dulu**
+(file dan/atau NATS, idempotent per `job_id`), lalu KV `completed` dengan `result_ref` = `{file, subject,
+stream_seq, size, sha256}` (tanpa hasil), lalu ack. Redelivery job itu mengirim ulang hasil dari file atau dari
+pesan di stream (diverifikasi sha256), bukan sekadar ack. Gateway `GET /v1/jobs/{id}` juga membaca hasilnya dari
+stream. Hasil yang muat di KV tetap memakai urutan lama (KV dulu, lalu sink). **Konsumen `jobs.ai.completed`
+harus siap menerima hasil ganda** untuk jalur ini: bila KV gagal ditulis setelah sink (NATS putus, job diambil alih),
+redelivery mengirim hasil lagi. Dedup pakai `job_id`.
 
 **DLQ** (`jobs.ai.dlq`): `job_id, reason, error, attempts, delivery_count, worker_id, original_subject,
 stream_sequence, original_payload, failed_at`.
