@@ -329,13 +329,17 @@ async def t_kill_restart(c: Ctx) -> None:
     log("== T1b: worker di-SIGKILL (crash) saat job berjalan")
     jid = f"{RUN}-crash"
     await c.publish(jid, LONG, 1500)
-    await c.wait_state(jid, ("processing",), 60)
+    held = await c.wait_state(jid, ("processing",), 60)
     await asyncio.sleep(3)
-    out = await asyncio.to_thread(vm, f"docker kill -s KILL {WORKER}", 60)
-    log(f"   worker di-kill ({out}); KV: {(await c.state(jid))['status']}")
+    # Multi-instance: matikan instance yang benar-benar memegang job (bukan selalu WORKER).
+    target = (held and await container_of(held.get("worker_id") or "")) or WORKER
+    idx = WORKERS.index(target) if target in WORKERS else 0
+    out = await asyncio.to_thread(vm, f"docker kill -s KILL {target}", 60)
+    log(f"   pemegang job di-kill ({out}, worker_id={held and held.get('worker_id')}); "
+        f"KV: {(await c.state(jid))['status']}")
     await asyncio.sleep(3)
-    await asyncio.to_thread(vm, f"docker start {WORKER}", 60)
-    ready = await c.wait_worker_ready()
+    await asyncio.to_thread(vm, f"docker start {target}", 60)
+    ready = await c.wait_worker_ready(worker=target, url=METRICS_URLS[idx])
     log(f"   worker start lagi, siap={ready}; menunggu redelivery setelah ack_wait (60s)")
     st = await c.wait_state(jid, ("completed", "failed"), 300)
     check("T1b job selesai setelah crash (redelivery + klaim ulang)", st and st["status"] == "completed",
@@ -473,7 +477,8 @@ async def t_multi_concurrency(c: Ctx) -> None:
 
     t = asyncio.create_task(sampler())
     start = time.monotonic()
-    await asyncio.gather(*(c.publish(j, f"Sebutkan tiga fakta singkat tentang angka {i}.", 1024)
+    # 2048: gpt-oss memakai sebagian besar token untuk reasoning; 1024 kadang habis sebelum menjawab.
+    await asyncio.gather(*(c.publish(j, f"Sebutkan tiga fakta singkat tentang angka {i}.", 2048)
                            for i, j in enumerate(ids)))
     sts = [await c.wait_state(j, ("completed", "failed"), 900) for j in ids]
     stop.set()

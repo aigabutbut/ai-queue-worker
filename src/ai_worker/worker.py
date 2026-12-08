@@ -389,7 +389,7 @@ class Worker:
                 await self.gate.wait_available(1.0)
                 continue
             try:
-                slot = await pool.acquire(stop=self.stop_event)
+                slot = await pool.acquire(stop=self.stop_event, has_work=self._has_backlog)
             except Exception as exc:
                 await self._fetch_failed(exc, "acquire slot gagal")
                 continue
@@ -424,6 +424,14 @@ class Worker:
             finally:
                 if not handed_off:
                     await pool.release(slot)
+
+    async def _has_backlog(self) -> bool:
+        """Durable ini punya pesan yang belum dikirim ke instance mana pun? Gagal dicek = anggap tidak."""
+        try:
+            assert self._sub is not None
+            return (await self._sub.consumer_info()).num_pending > 0
+        except Exception:
+            return False
 
     async def _fetch_failed(self, exc: Exception, what: str) -> None:
         self._fetch_errors += 1

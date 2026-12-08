@@ -176,6 +176,13 @@ lewat KV `AI_LLM_SLOTS`:
   lokal dilewati. **Fairness:** instance mengambil slot lalu `fetch(batch=1)` dengan timeout
   `SLOT_FETCH_TIMEOUT` (0,1 s). Antrean kosong → slot langsung dilepas dan instance tidur
   `SLOT_IDLE_BACKOFF`–2×`SLOT_IDLE_BACKOFF` detik, jadi instance yang idle tidak menahan GPU.
+- **Handoff antar-instance sibuk:** instance yang mendapati pool penuh *dan* durable-nya masih punya pesan
+  (`num_pending > 0`) menulis petunjuk `<backend_id>.want` (CAS, tidak menimpa penunggu lain yang masih
+  segar). Selama petunjuk instance lain masih segar, instance lain tidak mencoba slot dan mengalah satu
+  putaran, sehingga instance yang baru selesai tidak langsung merebut slotnya lagi (tanpa ini, di homelab 12/12
+  job jatuh ke satu instance). Petunjuk dikosongkan saat penunggu mendapat slot dan kedaluwarsa sendiri setelah
+  3 × `SLOT_POLL_INTERVAL` + 1 dtk bila penunggunya mati. Biaya: saat dua instance bergantian, ada jeda
+  ≤ satu putaran polling per handoff.
 - Metric: `ai_worker_backend_slots{backend_id}`, `ai_worker_backend_slots_discovered{backend_id}` (-1 =
   tidak diketahui), `ai_worker_slots_held`, `ai_worker_slot_wait_seconds`, `ai_worker_slot_lost_total`.
 
