@@ -541,9 +541,21 @@ src/ai_worker/
 
 ## Roadmap
 
-- **V2** — beberapa instance worker, concurrency sadar-resource.
-- **V3** — routing per model/GPU: subject & durable berbeda per jenis job (coding, analysis, embedding…).
-- **V4** — integrasi Scheduler, Supervisor, dan Agent Lifecycle Controller.
+| Versi | Status | Isi |
+|---|---|---|
+| **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
+| **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
+| **V3** (`v3.0.0`–`v3.2.0`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`). |
+| **V4** | 📝 direncanakan | Event job + helper lease bersama → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
+| **V5** | 💭 bersyarat | Agent Lifecycle Controller: state machine agent multi-langkah (Architect → Builder → QA → Security → review manusia), menggantikan orkestrasi di n8n. |
+
+Riwayat rilis:
+- `v3.2.0`: `deploy/portainer-route.yml` (satu worker per rute dengan backend, slot, dan kunci sendiri), sehingga
+  rute embedding bisa berjalan di server embedding terpisah. Versi paket kini sesuai tag. Sebelumnya `v3.x`
+  melaporkan `2.0.0` di metrics dan registry.
+- `v3.1.0`: login NATS per service (`NATS_AUTH_MODE=auth`).
+- `v3.0.0`: routing per jenis job, task embedding, node n8n 0.2.0.
+- `v2.0.0`: multi-instance + slot pool.
 
 ## Lisensi
 
