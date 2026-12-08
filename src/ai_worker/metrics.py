@@ -20,6 +20,11 @@ QUEUE_WAIT = Histogram(
     "Waktu menunggu slot inference (LLM semaphore)",
     buckets=(0.01, 0.1, 0.5, 1, 5, 10, 30, 60, 120),
 )
+FENCED = Counter(
+    "ai_worker_fenced_total",
+    "Tulis status job yang ditolak karena revisi KV sudah berubah (kepemilikan job hilang)",
+    ["stage"],  # renew | completed | retry_wait | failed
+)
 ACTIVE_JOBS = Gauge("ai_worker_active_jobs", "Job yang sedang ditangani worker")
 LLM_ACTIVE = Gauge("ai_worker_llm_active_requests", "Request inference yang sedang berjalan")
 LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukses")

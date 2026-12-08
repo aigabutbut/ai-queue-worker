@@ -119,8 +119,12 @@ bisa menghabiskan `max_tokens` kecil untuk berpikir; di bawah ~1024 job berakhir
   dan kapasitas VRAM (mis. GPU 8 GB + model 9B → `1`).
 - Heartbeat `in_progress()` berjalan sejak pesan diterima (termasuk saat menunggu semaphore) setiap
   `NATS_ACK_WAIT/4` detik.
-- Beberapa instance boleh memakai durable yang sama; set `NATS_MAX_ACK_PENDING` = jumlah instance ×
-  concurrency. Klaim KV (CAS + lease) mencegah dua worker memproses `job_id` yang sama.
+- Satu instance per durable untuk saat ini. Klaim KV memakai CAS + lease, dan setiap tulis status
+  setelah klaim berpagar revisi KV: worker yang kehilangan kepemilikan (beku, terputus, lease habis)
+  tidak bisa menimpa status atau mengirim hasil kedua (metric `ai_worker_fenced_total`). Lease
+  (`JOB_LEASE_SECONDS`, default max(30, 3 × `NATS_ACK_WAIT`/4) detik) diperpanjang heartbeat, jadi
+  worker yang mati kehilangan job-nya dalam ±45 detik. Beberapa instance pada durable yang sama baru
+  **didukung mulai v2** (registry instance + consumer multi-instance belum ada di v1).
 
 ## Graceful shutdown
 

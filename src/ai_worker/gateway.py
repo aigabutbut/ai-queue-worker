@@ -48,7 +48,7 @@ def job_view(job_id: str, state: JobState | None) -> dict[str, Any]:
         return {"job_id": job_id, "status": "unknown", "attempts": 0, "error": None, "result": None}
     return {
         "job_id": job_id,
-        "status": state.status.value,
+        "status": str(state.status),
         "attempts": state.attempts,
         "error": state.error,
         "result": state.result.model_dump(mode="json") if state.result else None,

@@ -127,7 +127,9 @@ class JobStatus(StrEnum):
 class JobState(BaseModel):
     """Nilai di bucket KV `AI_JOB_STATE`, key = job_id."""
 
-    status: JobStatus
+    # Status yang tidak dikenal (ditulis versi lebih baru, mis. `cancelled`) disimpan apa adanya sebagai
+    # string, bukan error validasi: worker membiarkannya ("jangan sentuh") dan gateway menampilkannya mentah.
+    status: JobStatus | str
     worker_id: str
     attempts: int = 0
     timeouts: int = 0  # berapa kali inference job ini melebihi JOB_TIMEOUT
@@ -137,8 +139,22 @@ class JobState(BaseModel):
     result: JobResult | None = None
     result_stored: bool = False
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _known_status(cls, v: object) -> object:
+        if isinstance(v, str) and not isinstance(v, JobStatus):
+            try:
+                return JobStatus(v)
+            except ValueError:
+                return v
+        return v
+
+    @property
+    def status_known(self) -> bool:
+        return isinstance(self.status, JobStatus)
+
     def lease_active(self, now: float | None = None) -> bool:
-        return self.status == JobStatus.PROCESSING and self.lease_until > (now or time.time())
+        return self.status == JobStatus.PROCESSING and self.lease_until > (time.time() if now is None else now)
 
 
 class DeadLetter(BaseModel):

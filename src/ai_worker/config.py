@@ -106,6 +106,8 @@ class Settings(BaseSettings):
     # --- operasional -------------------------------------------------------
     metrics_port: int = Field(default=9108, ge=0, le=65535)  # 0 = nonaktif
     shutdown_timeout: float = Field(default=60.0, gt=0)
+    # Lama lease `processing` di KV; diperpanjang heartbeat. Kosong = max(30, 3 × interval heartbeat).
+    job_lease_seconds: float | None = Field(default=None, gt=0)
     alive_file: str = "/tmp/worker.alive"
 
     @field_validator("nats_stream_subjects", mode="before")
@@ -149,6 +151,8 @@ class Settings(BaseSettings):
             raise ValueError("LLM_DEFAULT_MAX_TOKENS tidak boleh > LLM_MAX_TOKENS_CAP")
         if self.nats_ack_wait < 3 * self.heartbeat_interval:
             raise ValueError("NATS_ACK_WAIT terlalu kecil untuk interval heartbeat")
+        if self.lease_seconds < 2 * self.heartbeat_interval:
+            raise ValueError("JOB_LEASE_SECONDS harus >= 2 × interval heartbeat (NATS_ACK_WAIT/4) agar renew sempat")
         if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
             raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
         if bool(self.gatus_url) != bool(self.gatus_token):
@@ -167,8 +171,12 @@ class Settings(BaseSettings):
 
     @property
     def lease_seconds(self) -> float:
-        """Lama klaim `processing` di KV dianggap masih dipegang worker."""
-        return self.llm_queue_timeout + self.job_timeout + 30.0
+        """Lama klaim `processing` di KV dianggap masih dipegang worker.
+
+        Heartbeat memperpanjangnya tiap `heartbeat_interval`, jadi worker yang mati kehilangan lease
+        dalam hitungan puluhan detik (bukan `llm_queue_timeout + job_timeout` seperti v1).
+        """
+        return self.job_lease_seconds or max(30.0, 3 * self.heartbeat_interval)
 
     @property
     def telegram_enabled(self) -> bool:
