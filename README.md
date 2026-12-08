@@ -57,6 +57,8 @@ Producer/agents ──► NATS JetStream (AI_JOBS, durable pull consumer)
 - **Schema 2 (V3)** menambah `kind` (nama rute, lihat [Rute & jenis job](#rute--jenis-job)), `task`
   (`chat` | `embedding`, kosong = chat), dan `input` (daftar teks, maks. 256, hanya untuk `embedding`). Field ini
   hanya sah dengan `"schema_version": 2`; job v1 yang memuatnya ditolak.
+- **Schema 3** menambah `data_class` (`sensitive` | `normal`, kosong = `sensitive`) dan `source_client` (ditulis
+  gateway). Lihat [Kebijakan data & rute cloud](#kebijakan-data--rute-cloud).
 - **Embedding:** `{"schema_version": 2, "job_id": "...", "task": "embedding", "input": ["teks 1", "teks 2"]}`
   memanggil `POST {LLM_BASE_URL}/v1/embeddings` (llama-server `--embedding` dengan `--pooling` selain `none`),
   dengan retry, error, dan gate yang sama dengan chat. Batas: `EMBED_MAX_INPUTS` (default 256) teks per job dan
@@ -257,6 +259,38 @@ worker tanpa informasi rute menerima `kind` apa pun.
 
 **Urutan rollout:** semua worker harus menjalankan versi yang menerima schema 2 **sebelum** produsen mana pun
 mengirim schema 2. Worker v2.0.0 mengirim job schema 2 ke DLQ `invalid_job`.
+
+### Kebijakan data & rute cloud
+
+Rute bisa diarahkan ke backend cloud (proxy OpenAI-compatible, mis. 9router). Supaya data sensitif tidak terkirim
+ke cloud karena salah pilih `kind`, ada tiga lapis rem salah konfigurasi. Ini **bukan** DLP: isi payload tidak
+dipindai.
+
+1. **Rute:** `provider` (`local` default | `cloud`) dan `data_class` (`sensitive` default | `normal`). Rute `cloud`
+   wajib `data_class: normal` dan subject `jobs.ai.cloud.<nama>`; rute lokal tidak boleh memakai prefix itu
+   (prefix terpisah memudahkan ACL NATS).
+   ```json
+   "cloud-analysis": {"subject": "jobs.ai.cloud.analysis", "backend_id": "9router",
+                      "provider": "cloud", "data_class": "normal"}
+   ```
+2. **Job:** `data_class` per job (schema 3), kosong = `sensitive`. Job ke rute cloud wajib `"data_class": "normal"`.
+   Gateway menolaknya dengan 403 `policy_violation`; worker cloud mengirimnya ke DLQ `policy_violation` (untuk
+   produsen yang publish langsung ke NATS) tanpa memanggil backend.
+3. **Klien gateway:** `GATEWAY_CLIENTS_JSON` memberi tiap klien key sendiri dan daftar kind yang boleh dipakai.
+   ```json
+   {"n8n-cloud": {"key_sha256": "<sha256 hex dari key>", "kinds": ["*", "cloud-analysis"]}}
+   ```
+   `"*"` = semua kind **lokal**; kind cloud harus disebut satu per satu. Hanya hash key yang disimpan
+   (`printf %s "$KEY" | sha256sum`). `GATEWAY_API_KEY` lama tetap berlaku sebagai klien `default` dengan `["*"]`,
+   jadi klien lama tidak pernah bisa mengirim ke cloud. Gateway menulis `source_client` (nama klien) ke job
+   schema 3 dan ke hasilnya untuk audit; nilai `source_client` dari klien ditimpa.
+
+Worker cloud diset `LLM_PROVIDER=cloud` dan `WORKER_ROUTE`; worker gagal start bila `LLM_PROVIDER` tidak sama
+dengan `provider` rutenya, atau bila `LLM_PROVIDER=cloud` tanpa tabel rute.
+
+**Urutan rollout schema 3:** gateway & worker versi baru dulu dengan `ROUTES_JSON` lama (`Route` dan `JobRequest`
+menolak field yang tidak dikenal, jadi versi lama gagal start dengan rute ber-`provider`), baru tambahkan rute cloud,
+baru produsen mengirim `data_class`. Worker versi lama mengirim job schema 3 ke DLQ `invalid_job`.
 
 **Backend kedua + rute tambahan di Portainer.** [deploy/portainer-heavy.yml](deploy/portainer-heavy.yml) adalah
 stack web editor untuk backend kedua (`worker-heavy` di `jobs.ai.heavy` + `gateway-heavy`) dengan service
@@ -475,11 +509,12 @@ diisi) dan membaca status/hasil dari KV `AI_JOB_STATE`.
 |---|---|
 | `POST /v1/jobs[?wait=<detik>]` | Kirim job (schema sama dengan pesan NATS; `job_id` opsional, dibuat otomatis). `wait>0` → tunggu hasil: 200 bila selesai, 202 bila belum |
 | `GET /v1/jobs/{job_id}[?wait=<detik>]` | Status + hasil (`queued` / `processing` / `retry_wait` / `completed` / `failed`), 404 bila tidak dikenal |
-| `GET /v1/routes` | Daftar rute (`kind`, subject, `backend_id`, task) dan `default_kind`; `routing: false` bila tabel rute kosong |
+| `GET /v1/routes` | Daftar rute (`kind`, subject, `backend_id`, task, `provider`, `data_class`) dan `default_kind`; `routing: false` bila tabel rute kosong |
 | `GET /healthz` | Koneksi NATS (tanpa auth) |
 
-- Auth: `Authorization: Bearer <GATEWAY_API_KEY>` atau `X-API-Key: <GATEWAY_API_KEY>`. Wajib diset bila
-  port terbuka ke LAN.
+- Auth: `Authorization: Bearer <key>` atau `X-API-Key: <key>`; key = `GATEWAY_API_KEY` atau key klien di
+  `GATEWAY_CLIENTS_JSON`. Wajib diset bila port terbuka ke LAN. Kind cloud ditolak 403 untuk klien yang tidak
+  diizinkan atau job tanpa `"data_class": "normal"`.
 - Idempotent: POST dengan `job_id` yang sudah `completed` langsung mengembalikan hasil tersimpan, tanpa
   inference ulang. Di n8n pakai `job_id: 'n8n-' + $execution.id` agar retry node aman.
 - `wait` dibatasi `GATEWAY_MAX_WAIT` (default 600 detik). Set timeout node HTTP Request sedikit di atas

@@ -8,12 +8,17 @@
 Routing (V3): dengan tabel rute (ROUTES_JSON / ROUTES_FILE), job dengan `kind` dipublish ke subject rute itu dan
 job tanpa `kind` ke rute DEFAULT_KIND. Tanpa tabel rute gateway berperilaku v1 (publish ke NATS_SUBJECT) dan body
 yang memakai `kind` ditolak 400. Body yang memakai field v2 (`kind`, `task`, `input`) tanpa `schema_version`
-otomatis dikirim sebagai schema 2; body tanpa field v2 tetap v1 murni.
+otomatis dikirim sebagai schema 2; body tanpa field v2 tetap v1 murni. Field v3 (`data_class`) → schema 3.
+
+Kebijakan data (Langkah 13.1b): kind ber-`provider: cloud` hanya untuk klien yang mencantumkan kind itu di
+GATEWAY_CLIENTS_JSON, dan job-nya wajib `data_class: "normal"` (selain itu 403). Job schema 3 diberi
+`source_client` = nama klien (nilai dari klien ditimpa).
 
 Status dibaca dari JetStream KV `AI_JOB_STATE` (sumber kebenaran yang sama dengan worker).
 `wait` > 0 menunggu sampai job `completed`/`failed` atau waktu habis (200 jika selesai, 202 jika belum).
 POST dengan job_id yang sudah selesai langsung mengembalikan hasil tersimpan tanpa inference ulang.
-Autentikasi: header `Authorization: Bearer <GATEWAY_API_KEY>` atau `X-API-Key` (jika key diset).
+Autentikasi: header `Authorization: Bearer <key>` atau `X-API-Key`. Key = GATEWAY_API_KEY (klien `default`, kind
+lokal saja) atau key salah satu klien di GATEWAY_CLIENTS_JSON. Tanpa key sama sekali: tanpa autentikasi, kind lokal.
 """
 
 from __future__ import annotations
@@ -21,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import hmac
 import json
 import logging
 import signal
@@ -34,11 +38,13 @@ import nats.errors
 from aiohttp import web
 from pydantic import ValidationError
 
+from .clients import ANONYMOUS_CLIENT
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
-from .models import V2_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .models import V2_FIELDS, V3_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
 from .natsauth import auth_options
+from .routes import Route
 from .sinks import JetStreamPublisher
 from .state import JobStateStore
 
@@ -49,6 +55,7 @@ TERMINAL = (JobStatus.COMPLETED, JobStatus.FAILED)
 NATS_ERRORS = (TimeoutError, nats.errors.Error)
 POLL_INTERVAL = 0.5
 SETTINGS_KEY: web.AppKey[Settings] = web.AppKey("settings", Settings)
+CLIENT_KEY: web.RequestKey[str] = web.RequestKey("ai_queue_client", str)  # nama klien yang terautentikasi
 
 
 def job_view(job_id: str, state: JobState | None, loaded: JobResult | None = None) -> dict[str, Any]:
@@ -92,14 +99,17 @@ class Gateway:
 
     @web.middleware
     async def _auth(self, request: web.Request, handler):
-        key = self.s.gateway_api_key.get_secret_value() if self.s.gateway_api_key else None
-        if key and request.path != "/healthz":
+        clients = self.s.client_table
+        request[CLIENT_KEY] = ANONYMOUS_CLIENT
+        if clients.auth_required and request.path != "/healthz":
             supplied = request.headers.get("X-API-Key") or ""
             auth = request.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 supplied = auth[7:].strip()
-            if not hmac.compare_digest(supplied.encode(), key.encode()):
+            name = clients.identify(supplied) if supplied else None
+            if name is None:
                 return web.json_response({"error": "unauthorized"}, status=401)
+            request[CLIENT_KEY] = name
         return await handler(request)
 
     def _wait_param(self, request: web.Request) -> float:
@@ -123,19 +133,30 @@ class Gateway:
         return web.json_response({"routing": True, "default_kind": self.s.default_kind,
                                   "routes": table.public_view()})
 
-    def _subject_for(self, job: JobRequest) -> str:
-        """Subject tujuan job. ValueError = kind tidak bisa dirutekan (→ 400)."""
+    def _route_for(self, job: JobRequest) -> tuple[str, str | None, Route | None]:
+        """(subject, kind, rute) tujuan job. ValueError = kind tidak bisa dirutekan (→ 400)."""
         table = self.s.route_table
         if table is None:
             if job.kind is not None:
                 raise ValueError("routing tidak dikonfigurasi di gateway ini (ROUTES_JSON/ROUTES_FILE kosong); "
                                  "kirim tanpa 'kind'")
-            return self.s.nats_subject
+            return self.s.nats_subject, None, None
         kind = job.kind or self.s.default_kind
         route = table.get(kind)
         if route is None:
             raise ValueError(f"kind {kind!r} tidak dikenal; lihat GET /v1/routes")
-        return route.subject
+        return route.subject, kind, route
+
+    def _policy_error(self, client: str, kind: str | None, route: Route | None, job: JobRequest) -> str | None:
+        """Alasan penolakan 403 (Langkah 13.1b), atau None bila boleh."""
+        if kind is None or route is None:
+            return None
+        if not self.s.client_table.allows(client, kind, self.s.route_table):
+            return f"klien {client!r} tidak diizinkan memakai kind {kind!r}"
+        if route.is_cloud and job.effective_data_class != "normal":
+            return (f"kind {kind!r} dikirim ke backend cloud: job wajib menyatakan \"data_class\": \"normal\" "
+                    f"(job ini: {job.effective_data_class!r})")
+        return None
 
     async def submit(self, request: web.Request) -> web.Response:
         wait = self._wait_param(request)
@@ -147,8 +168,11 @@ class Gateway:
         if isinstance(data, dict):
             if not data.get("job_id"):
                 data["job_id"] = uuid.uuid4().hex
-            if "schema_version" not in data and any(data.get(f) is not None for f in V2_FIELDS):
-                data["schema_version"] = 2
+            if "schema_version" not in data:
+                if any(data.get(f) is not None for f in V3_FIELDS):
+                    data["schema_version"] = 3
+                elif any(data.get(f) is not None for f in V2_FIELDS):
+                    data["schema_version"] = 2
         payload = json.dumps(data).encode()
         try:
             job = parse_job(payload, max_bytes=self.s.max_payload_bytes, max_tokens_cap=self.s.llm_max_tokens_cap,
@@ -157,9 +181,16 @@ class Gateway:
         except InvalidJobError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         try:
-            subject = self._subject_for(job)
+            subject, kind, route = self._route_for(job)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        client = request.get(CLIENT_KEY, ANONYMOUS_CLIENT)
+        denied = self._policy_error(client, kind, route, job)
+        if denied is not None:
+            log.warning("job ditolak kebijakan", extra={"job_id": job.job_id, "client": client, "kind": kind})
+            return web.json_response({"error": denied, "reason": "policy_violation"}, status=403)
+        if job.schema_version >= 3:
+            job = job.model_copy(update={"source_client": client})
 
         try:
             state, _ = await self.store.get(job.job_id)

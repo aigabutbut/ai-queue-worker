@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-ai-queue",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "n8n node for ai-queue-worker: run prompts on a local llama.cpp model through a NATS JetStream job queue with retries, DLQ and GPU-aware concurrency.",
   "license": "MIT",
   "homepage": "https://github.com/aigabutbut/ai-queue-worker/tree/main/integrations/n8n-nodes-ai-queue",

@@ -7,6 +7,7 @@ const {
 	GatewayError,
 	InvalidInputError,
 	JOB_ID_PATTERN,
+	applyDataClass,
 	applyKind,
 	generateJobId,
 	kindOptions,
@@ -177,6 +178,20 @@ test('applyKind: kind valid ditempel tanpa schema_version, kind tidak valid dito
 	for (const bad of ['Coding', 'a', '9x', 'has_underscore', 'x'.repeat(33)]) {
 		assert.throws(() => applyKind(job, bad), InvalidInputError, bad);
 	}
+});
+
+test('applyDataClass: sensitive/kosong tidak mengubah payload, normal ditempel, nilai lain ditolak', () => {
+	for (const v of ['', 'sensitive', undefined, null]) {
+		assert.equal(applyDataClass(job, v), job);
+	}
+	assert.deepEqual(applyDataClass(job, 'normal'), { ...job, data_class: 'normal' });
+	assert.equal(job.data_class, undefined, 'job asli tidak diubah');
+	assert.throws(() => applyDataClass(job, 'public'), InvalidInputError);
+});
+
+test('kindOptions: rute cloud diberi catatan Data Class', () => {
+	const opts = kindOptions({ routes: [{ kind: 'cloud-analysis', backend_id: '9router', task: 'chat', provider: 'cloud' }] });
+	assert.match(opts[1].description, /CLOUD/);
 });
 
 test('parseTexts: satu teks per baris, baris kosong dibuang', () => {

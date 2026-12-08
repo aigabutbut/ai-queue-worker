@@ -170,6 +170,17 @@ class JobProcessor:
             await self._dead_letter(msg, job, "wrong_route", f"kind {job.kind!r} bukan rute worker ini ({served!r})",
                                     0, delivery_count, stream_seq)
             return
+        # 1c. Kebijakan data (Langkah 13.1b): rute cloud hanya menerima job yang menyatakan data_class "normal".
+        # Gateway sudah menolaknya (403); cek ini untuk produsen yang publish langsung ke NATS.
+        route = self._s.route_table.get(served) if served is not None and self._s.route_table else None
+        if route is not None and route.is_cloud and job.effective_data_class != "normal":
+            log.warning("job sensitif ke rute cloud ditolak", extra={"kind": served,
+                                                                     "data_class": job.effective_data_class})
+            metrics.JOBS_FAILED.labels("policy_violation").inc()
+            await self._dead_letter(msg, job, "policy_violation",
+                                    f"rute cloud {served!r} hanya menerima job data_class 'normal' "
+                                    f"(job: {job.effective_data_class!r})", 0, delivery_count, stream_seq)
+            return
         if ctx["slot"] is not None:
             ctx["slot"].job_id = job.job_id
         if job.job_id in self._active_jobs:
@@ -285,7 +296,7 @@ class JobProcessor:
         # 4. Hasil durabel → ack.
         common = dict(job_id=job.job_id, model=response.model, usage=response.usage, attempt=attempts,
                       llm_attempts=response.attempts, duration_ms=int((time.monotonic() - started) * 1000),
-                      worker_id=self.worker_id, metadata=job.metadata)
+                      worker_id=self.worker_id, metadata=job.metadata, source_client=job.source_client)
         if isinstance(response, EmbeddingResponse):
             result = JobResult(schema_version=2, output="", output_type="embedding", embedding=response.vectors,
                                dim=response.dim, **common)

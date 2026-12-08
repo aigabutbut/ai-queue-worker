@@ -435,6 +435,9 @@ class Worker:
         """WORKER_ROUTE + tabel rute: subject (dan backend) worker harus sama dengan rute itu. Salah = gagal start."""
         route_name, table = self.s.worker_route, self.s.route_table
         if not route_name or table is None:
+            if self.s.llm_provider == "cloud":
+                raise StartupError("LLM_PROVIDER=cloud butuh WORKER_ROUTE dan tabel rute (ROUTES_JSON/ROUTES_FILE) "
+                                   "agar kebijakan data rute cloud bisa ditegakkan")
             return
         route = table.get(route_name)
         if route is None:
@@ -445,6 +448,9 @@ class Worker:
         if self.s.backend_id and route.backend_id != self.s.backend_id:
             raise StartupError(f"WORKER_ROUTE {route_name!r} memakai backend {route.backend_id!r}, tetapi "
                                f"BACKEND_ID={self.s.backend_id!r}")
+        if route.provider != self.s.llm_provider:
+            raise StartupError(f"WORKER_ROUTE {route_name!r} ber-provider {route.provider!r}, tetapi "
+                               f"LLM_PROVIDER={self.s.llm_provider!r}")
 
     async def _fetch_failed(self, exc: Exception, what: str) -> None:
         self._fetch_errors += 1

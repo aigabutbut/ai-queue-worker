@@ -20,10 +20,13 @@ from pydantic import (
 from .errors import InvalidJobError
 from .routes import KIND_PATTERN
 
-SCHEMA_VERSION = 1  # versi hasil / DLQ; JobRequest menerima 1 dan 2
+SCHEMA_VERSION = 1  # versi hasil / DLQ; JobRequest menerima 1, 2, dan 3
 # Field yang hanya sah di schema_version 2. Semuanya default None: gateway me-serialize dengan
 # exclude_none=True sehingga job tanpa field v2 tetap v1 murni (bisa dibaca worker v1).
 V2_FIELDS = ("kind", "task", "input")
+# Field schema_version 3 (kebijakan data, Langkah 13.1b). Juga default None, jadi job tanpa field ini tidak berubah.
+V3_FIELDS = ("data_class", "source_client")
+CLIENT_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,47}$"
 EMBED_MAX_INPUTS = 256
 # Dipakai juga sebagai key KV & nama file → dibatasi ke karakter aman.
 JOB_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
@@ -66,7 +69,7 @@ class GenerationParams(BaseModel):
 class JobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[1, 2] = SCHEMA_VERSION
+    schema_version: Literal[1, 2, 3] = SCHEMA_VERSION
     job_id: str = Field(pattern=JOB_ID_PATTERN)
     messages: list[ChatMessage] | None = Field(default=None, min_length=1, max_length=200)
     prompt: str | None = Field(default=None, min_length=1)
@@ -79,12 +82,20 @@ class JobRequest(BaseModel):
     task: Literal["chat", "embedding"] | None = None  # None = chat
     input: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1,
                                                                      max_length=EMBED_MAX_INPUTS)
+    # --- schema v3 (Langkah 13.1b) ---
+    # Kosong = "sensitive": job hanya boleh ke rute cloud bila menyatakan "normal" secara eksplisit.
+    data_class: Literal["sensitive", "normal"] | None = None
+    # Nama klien gateway yang mengirim job (ditulis gateway; nilai dari klien ditimpa). Untuk audit.
+    source_client: str | None = Field(default=None, pattern=CLIENT_NAME_PATTERN)
 
     @model_validator(mode="after")
     def _one_input(self, info: ValidationInfo) -> JobRequest:
         used_v2 = [f for f in V2_FIELDS if getattr(self, f) is not None]
         if self.schema_version == 1 and used_v2:
             raise ValueError(f"field {', '.join(used_v2)} butuh schema_version 2")
+        used_v3 = [f for f in V3_FIELDS if getattr(self, f) is not None]
+        if self.schema_version < 3 and used_v3:
+            raise ValueError(f"field {', '.join(used_v3)} butuh schema_version 3")
         if self.is_embedding:
             if self.input is None:
                 raise ValueError("task 'embedding' butuh 'input' (daftar teks)")
@@ -109,6 +120,10 @@ class JobRequest(BaseModel):
     @property
     def is_embedding(self) -> bool:
         return self.task == "embedding"
+
+    @property
+    def effective_data_class(self) -> str:
+        return self.data_class or "sensitive"
 
     def chat_messages(self) -> list[dict[str, str]]:
         msgs: list[dict[str, str]] = []
@@ -154,6 +169,7 @@ class JobResult(BaseModel):
     worker_id: str
     completed_at: datetime = Field(default_factory=utcnow)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    source_client: str | None = None  # dari job schema 3 (audit)
 
 
 class ResultRef(BaseModel):

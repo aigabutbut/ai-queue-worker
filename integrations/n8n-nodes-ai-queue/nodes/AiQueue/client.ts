@@ -238,6 +238,19 @@ export function applyKind<T extends Record<string, unknown>>(job: T, kind: unkno
 	return { ...job, kind: value };
 }
 
+/**
+ * Tempelkan `data_class` (Langkah 13.1b). `sensitive` (bawaan) = job tidak diubah sama sekali: gateway menganggap
+ * job tanpa `data_class` sensitif, jadi payload tetap kompatibel dengan gateway lama. `normal` = boleh ke rute cloud.
+ */
+export function applyDataClass<T extends Record<string, unknown>>(job: T, dataClass: unknown): T {
+	const value = String(dataClass ?? '').trim();
+	if (!value || value === 'sensitive') return job;
+	if (value !== 'normal') {
+		throw new InvalidInputError(`Invalid data class "${value}": use "sensitive" or "normal"`);
+	}
+	return { ...job, data_class: 'normal' };
+}
+
 export interface KindOption {
 	name: string;
 	value: string;
@@ -252,11 +265,15 @@ export function kindOptions(body: unknown, task: 'chat' | 'embedding' = 'chat'):
 	const defaultKind = (body as { default_kind?: unknown }).default_kind;
 	for (const r of routes) {
 		if (!r || typeof r !== 'object') continue;
-		const { kind, backend_id: backend, task: routeTask } = r as Record<string, unknown>;
+		const { kind, backend_id: backend, task: routeTask, provider } = r as Record<string, unknown>;
 		if (typeof kind !== 'string' || !kind) continue;
 		const routeKind = routeTask === 'embedding' ? 'embedding' : 'chat';
 		if (routeKind !== task) continue;
-		const notes = [backend ? `backend ${String(backend)}` : '', kind === defaultKind ? 'default' : '']
+		const notes = [
+			provider === 'cloud' ? 'CLOUD: needs Data Class = Normal' : '',
+			backend ? `backend ${String(backend)}` : '',
+			kind === defaultKind ? 'default' : '',
+		]
 			.filter(Boolean)
 			.join(', ');
 		options.push({ name: kind, value: kind, description: notes || undefined });
