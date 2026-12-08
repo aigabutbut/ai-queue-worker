@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import random
 import signal
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from .llm_client import LlamaClient
 from .processor import JobProcessor
 from .registry import InstanceRegistry
 from .sinks import build_sink
+from .slots import SlotPool
 from .state import JobStateStore
 
 log = logging.getLogger(__name__)
@@ -81,6 +83,8 @@ class Worker:
         self.gate = LLMGate()
         self.processor: JobProcessor | None = None
         self.registry: InstanceRegistry | None = None
+        self.slot_pool: SlotPool | None = None
+        self._fetch_errors = 0
 
     # ------------------------------------------------------------- lifecycle
     async def run(self) -> None:
@@ -95,6 +99,9 @@ class Worker:
             self.registry = InstanceRegistry(await self._ensure_registry_kv(self.js), self.s)
             await self.registry.register()
             self._sub = await self._subscribe(self.js)
+            if self.s.slot_pool_enabled:
+                self.slot_pool = SlotPool(await self._ensure_slots_kv(self.js), self.s)
+                await self.slot_pool.init_capacity(await self._discover_slots())
             self.processor = JobProcessor(
                 self.s,
                 store=JobStateStore(kv),
@@ -103,6 +110,7 @@ class Worker:
                 dlq=DeadLetterPublisher(self.js, self.s.nats_dlq_subject, self.s.nats_publish_timeout),
                 alerter=self.alerter,
                 gate=self.gate,
+                slot_pool=self.slot_pool,
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
             self._aux_tasks.append(asyncio.create_task(
@@ -115,6 +123,8 @@ class Worker:
                 "subject": self.s.nats_subject, "durable": self.s.nats_durable,
                 "worker_concurrency": self.s.worker_concurrency,
                 "llm_max_concurrency": self.s.llm_max_concurrency, "output_mode": self.s.output_mode.value,
+                "slot_pool": self.slot_pool is not None, "backend_id": self.s.backend_id,
+                "backend_slots": self.slot_pool.capacity if self.slot_pool else None,
             })
             await self._consume_loop()
         finally:
@@ -243,6 +253,24 @@ class Worker:
                 description="ai-queue-worker instance registry",
             )
 
+    async def _ensure_slots_kv(self, js: JetStreamContext):
+        try:
+            return await js.key_value(self.s.nats_slots_bucket)
+        except BucketNotFoundError:
+            log.info("membuat KV bucket slot backend", extra={"bucket": self.s.nats_slots_bucket})
+            return await js.create_key_value(
+                bucket=self.s.nats_slots_bucket,
+                history=1,
+                storage=StorageType.FILE,
+                description="ai-queue-worker slot pool backend LLM",
+            )
+
+    async def _discover_slots(self) -> int | None:
+        found = await self.llm.discover_slots()
+        if self.s.backend_id:
+            metrics.BACKEND_SLOTS_DISCOVERED.labels(self.s.backend_id).set(found if found is not None else -1)
+        return found
+
     def _consumer_config(self) -> ConsumerConfig:
         return ConsumerConfig(
             durable_name=self.s.nats_durable,
@@ -298,6 +326,9 @@ class Worker:
 
     # ------------------------------------------------------------------ loop
     async def _consume_loop(self) -> None:
+        if self.slot_pool is not None:
+            await self._slot_consume_loop()
+            return
         assert self.processor is not None
         error_streak = 0
         while not self.stop_event.is_set():
@@ -332,6 +363,81 @@ class Worker:
                 self._inflight.add(task)
                 task.add_done_callback(self._inflight.discard)
 
+    # ------------------------------------------------------- mode slot pool
+    async def _slot_consume_loop(self) -> None:
+        """Satu lane per slot yang boleh dipegang instance ini (min(WORKER_CONCURRENCY, LLM_MAX_CONCURRENCY))."""
+        lanes = [asyncio.create_task(self._slot_lane(), name=f"slot-lane-{i}")
+                 for i in range(self.s.slots_per_instance)]
+        try:
+            while not self.stop_event.is_set():
+                self._touch_alive()
+                done, _ = await asyncio.wait(lanes, timeout=1.0)
+                for t in done:
+                    t.result()  # lane hanya selesai karena stop; exception = bug → worker keluar & restart
+            await asyncio.gather(*lanes)
+        finally:
+            for t in lanes:
+                t.cancel()
+            await asyncio.gather(*lanes, return_exceptions=True)
+
+    async def _slot_lane(self) -> None:
+        """acquire slot → fetch(1) cepat → proses. Antrean kosong: lepas slot (fairness), tidur, ulangi."""
+        assert self.slot_pool is not None and self.processor is not None
+        pool = self.slot_pool
+        while not self.stop_event.is_set():
+            if not self.gate.available:
+                await self.gate.wait_available(1.0)
+                continue
+            try:
+                slot = await pool.acquire(stop=self.stop_event)
+            except Exception as exc:
+                await self._fetch_failed(exc, "acquire slot gagal")
+                continue
+            if slot is None:
+                continue
+            handed_off = False
+            try:
+                if self.stop_event.is_set() or not self.gate.available:
+                    continue
+                try:
+                    assert self._sub is not None
+                    msgs = await self._sub.fetch(batch=1, timeout=self.s.slot_fetch_timeout)
+                    self._fetch_errors = 0
+                except TimeoutError:
+                    msgs = []
+                except Exception as exc:
+                    await pool.release(slot)
+                    await self._fetch_failed(exc, "fetch gagal")
+                    continue
+                if not msgs:
+                    await pool.release(slot)
+                    await self._sleep_unless_stopped(self.s.slot_idle_backoff * (1 + random.random()))
+                    continue
+                task = asyncio.create_task(self.processor.handle(msgs[0], slot), name="job")
+                handed_off = True  # processor yang melepas slot
+                self._inflight.add(task)
+                task.add_done_callback(self._inflight.discard)
+                while not task.done() and not self.stop_event.is_set():
+                    await asyncio.wait({task}, timeout=1.0)
+                # Jeda singkat agar instance lain yang menunggu sempat mendapat slot.
+                await self._sleep_unless_stopped(0.05 + random.uniform(0, 0.05))
+            finally:
+                if not handed_off:
+                    await pool.release(slot)
+
+    async def _fetch_failed(self, exc: Exception, what: str) -> None:
+        self._fetch_errors += 1
+        delay = min(30.0, 2 ** min(self._fetch_errors, 5))
+        log.warning(what, extra={"error": repr(exc), "retry_in_s": delay})
+        await self._sleep_unless_stopped(delay)
+        if self.nc is not None and self.nc.is_connected:
+            with contextlib.suppress(Exception):
+                await self._resubscribe()
+
+    async def _sleep_unless_stopped(self, delay: float) -> None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.stop_event.wait(), delay)
+
     async def _health_loop(self) -> None:
         while not self.stop_event.is_set():
             healthy = await self.llm.health_check()
@@ -340,6 +446,8 @@ class Worker:
             else:
                 self.gate.mark_down("health check /health gagal")
             self.alerter.record_llm_health(healthy)
+            if self.slot_pool is not None and healthy:
+                await self._discover_slots()  # hanya metrik; kapasitas tetap dari key .cap
             # Saat llama.cpp turun, cek lebih sering agar pemrosesan cepat dilanjutkan.
             interval = self.s.llm_health_interval if healthy else self.s.llm_down_poll_interval
             with contextlib.suppress(TimeoutError):

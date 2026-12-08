@@ -142,6 +142,23 @@ class LlamaClient:
             raw=body,
         )
 
+    async def discover_slots(self) -> int | None:
+        """Jumlah slot paralel llama.cpp dari `GET /slots` (list per slot). None = tidak diketahui.
+
+        404/501 (endpoint dimatikan, `--no-slots`) atau format lain (mis. router mode) bukan error.
+        """
+        try:
+            resp = await self._client.get("/slots", timeout=self._s.llm_connect_timeout)
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            data = resp.json()
+        except ValueError:
+            return None
+        return len(data) if isinstance(data, list) and data else None
+
     async def health_check(self) -> bool:
         """llama.cpp `/health` → 200 jika model siap (503 saat loading)."""
         try:

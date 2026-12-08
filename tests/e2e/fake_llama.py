@@ -8,9 +8,11 @@ Perilaku dikendalikan isi prompt (pesan terakhir):
   SLOWONCE:<n>   -> panggilan pertama tidur n detik, berikutnya cepat
   lainnya        -> sukses, output "echo:<prompt>"
 `POST /admin/down` / `POST /admin/up` menirukan llama.cpp mati / memuat model (semua request → 503).
+`GET /slots` mengembalikan list sepanjang <slots> (seperti llama.cpp `--parallel`).
 
-`GET /stats` mengembalikan jumlah panggilan per prompt, teks alert Telegram, dan push Gatus yang diterima.
-Jalankan: python fake_llama.py <port>
+`GET /stats` mengembalikan jumlah panggilan per prompt, teks alert Telegram, push Gatus yang diterima, serta
+request chat yang sedang berjalan (`active`) dan maksimumnya (`max_active`; di-reset `POST /admin/reset_max`).
+Jalankan: python fake_llama.py <port> [slots]
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ from urllib.parse import parse_qsl, urlsplit
 calls: Counter[str] = Counter()
 telegram: list[str] = []
 gatus: list[dict] = []
+active = 0
+max_active = 0
+slots = 1
 down = threading.Event()  # set = tirukan llama.cpp mati / memuat model (HTTP 503)
 lock = threading.Lock()
 
@@ -52,10 +57,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"status": "ok"})
         if self.path == "/stats":
             with lock:
-                return self._send(200, {"calls": dict(calls), "telegram": list(telegram), "gatus": list(gatus)})
+                return self._send(200, {"calls": dict(calls), "telegram": list(telegram), "gatus": list(gatus),
+                                        "active": active, "max_active": max_active})
+        if self.path == "/slots":
+            return self._send(200, [{"id": i, "is_processing": False} for i in range(slots)])
         return self._send(404, {})
 
     def do_POST(self) -> None:
+        global max_active
+        if self.path == "/admin/reset_max":
+            with lock:
+                max_active = active
+            return self._send(200, {})
         if self.path.startswith("/api/v1/endpoints/"):  # Gatus external endpoint push
             url = urlsplit(self.path)
             with lock:
@@ -73,6 +86,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if down.is_set():
             return self._send(503, {"error": {"code": 503, "message": "Loading model"}})
+        self._track(1)
+        try:
+            self._chat(body)
+        finally:
+            self._track(-1)
+
+    @staticmethod
+    def _track(delta: int) -> None:
+        global active, max_active
+        with lock:
+            active += delta
+            max_active = max(max_active, active)
+
+    def _chat(self, body: dict) -> None:
         prompt = body["messages"][-1]["content"]
         with lock:
             calls[prompt] += 1
@@ -100,4 +127,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        slots = int(sys.argv[2])
     ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
