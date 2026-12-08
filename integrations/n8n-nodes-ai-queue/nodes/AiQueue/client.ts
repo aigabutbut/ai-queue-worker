@@ -4,6 +4,7 @@
  * Kontrak gateway:
  *   POST /v1/jobs?wait=N        → 200 (completed/failed) | 202 (belum selesai) | 400 | 401 | 503 (+Retry-After)
  *   GET  /v1/jobs/{id}?wait=N   → 200 | 202 | 404 (job tidak dikenal) | 401 | 503
+ *   GET  /v1/routes             → {routing, default_kind, routes: [{kind, subject, backend_id, task}]} (V3)
  * POST ulang dengan job_id yang sama aman: job yang sudah ada tidak diproses dua kali.
  */
 
@@ -20,6 +21,9 @@ export interface JobResult {
 	duration_ms?: number;
 	worker_id?: string;
 	metadata?: Record<string, unknown>;
+	output_type?: 'text' | 'embedding';
+	embedding?: number[][] | null;
+	dim?: number | null;
 	[key: string]: unknown;
 }
 
@@ -51,6 +55,10 @@ export type Sleeper = (ms: number) => Promise<void>;
 
 export const TERMINAL_STATUSES = ['completed', 'failed'];
 export const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+/** Sama dengan KIND_PATTERN worker (routes.py). */
+export const KIND_PATTERN = /^[a-z][a-z0-9-]{1,31}$/;
+/** Batas bawaan worker (EMBED_MAX_INPUTS); gateway tetap memeriksa batas yang dikonfigurasi. */
+export const EMBED_MAX_INPUTS = 256;
 
 /** Satu permintaan long-poll ke gateway paling lama sekian detik (aman untuk proxy/timeout HTTP). */
 export const DEFAULT_POLL_SECONDS = 60;
@@ -65,6 +73,14 @@ export class GatewayError extends Error {
 	) {
 		super(message);
 		this.name = 'GatewayError';
+	}
+}
+
+/** Isian node tidak valid (daftar teks, kind). Pesan tampil apa adanya di UI n8n. */
+export class InvalidInputError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'InvalidInputError';
 	}
 }
 
@@ -173,6 +189,81 @@ export async function waitForJob(
 	}
 }
 
+/**
+ * Daftar teks untuk embedding dari isian node: array JSON berisi string, atau satu teks per baris.
+ * Baris kosong dibuang. Melempar Error berbahasa Inggris (tampil di UI n8n) bila hasilnya tidak valid.
+ */
+export function parseTexts(raw: unknown): string[] {
+	let texts: unknown[];
+	if (Array.isArray(raw)) {
+		texts = raw;
+	} else {
+		const value = String(raw ?? '');
+		if (value.trim().startsWith('[')) {
+			let parsed: unknown = undefined;
+			try {
+				parsed = JSON.parse(value);
+			} catch {
+				parsed = undefined;
+			}
+			if (parsed === undefined) throw new InvalidInputError('Texts look like a JSON array but could not be parsed');
+			if (!Array.isArray(parsed)) throw new InvalidInputError('Texts must be a JSON array of strings');
+			texts = parsed;
+		} else {
+			texts = value.split(/\r?\n/);
+		}
+	}
+	const result: string[] = [];
+	for (const t of texts) {
+		if (typeof t !== 'string') throw new InvalidInputError('Every text must be a string');
+		if (t.trim()) result.push(t);
+	}
+	if (result.length === 0) throw new InvalidInputError('Add at least one text to embed');
+	if (result.length > EMBED_MAX_INPUTS) {
+		throw new InvalidInputError(`Too many texts (${result.length}); the worker accepts at most ${EMBED_MAX_INPUTS} per job`);
+	}
+	return result;
+}
+
+/**
+ * Tempelkan `kind` ke job. Kosong = job tidak diubah sama sekali (payload identik dengan node 0.1.x,
+ * jadi tetap jalan di gateway V2). `schema_version` tidak diisi: gateway V3 mengisinya otomatis.
+ */
+export function applyKind<T extends Record<string, unknown>>(job: T, kind: unknown): T {
+	const value = String(kind ?? '').trim();
+	if (!value) return job;
+	if (!KIND_PATTERN.test(value)) {
+		throw new InvalidInputError(`Invalid job kind "${value}": 2-32 characters, lowercase letters, digits or "-", starting with a letter`);
+	}
+	return { ...job, kind: value };
+}
+
+export interface KindOption {
+	name: string;
+	value: string;
+	description?: string;
+}
+
+/** Opsi dropdown "Job Kind" dari respons `GET /v1/routes`. Selalu diawali opsi rute bawaan (nilai kosong). */
+export function kindOptions(body: unknown, task: 'chat' | 'embedding' = 'chat'): KindOption[] {
+	const options: KindOption[] = [{ name: 'Default Route', value: '', description: 'No kind: the gateway default' }];
+	const routes = body && typeof body === 'object' ? (body as { routes?: unknown }).routes : undefined;
+	if (!Array.isArray(routes)) return options;
+	const defaultKind = (body as { default_kind?: unknown }).default_kind;
+	for (const r of routes) {
+		if (!r || typeof r !== 'object') continue;
+		const { kind, backend_id: backend, task: routeTask } = r as Record<string, unknown>;
+		if (typeof kind !== 'string' || !kind) continue;
+		const routeKind = routeTask === 'embedding' ? 'embedding' : 'chat';
+		if (routeKind !== task) continue;
+		const notes = [backend ? `backend ${String(backend)}` : '', kind === defaultKind ? 'default' : '']
+			.filter(Boolean)
+			.join(', ');
+		options.push({ name: kind, value: kind, description: notes || undefined });
+	}
+	return options;
+}
+
 /** Bentuk keluaran item n8n: field penting di level atas, objek lengkap tetap ada di `result`. */
 export function toItem(view: JobView): Record<string, unknown> {
 	const result = view.result ?? null;
@@ -186,6 +277,9 @@ export function toItem(view: JobView): Record<string, unknown> {
 		duration_ms: result?.duration_ms ?? null,
 		attempts: view.attempts ?? result?.attempt ?? null,
 		error: view.error ?? null,
+		output_type: result?.output_type ?? (result ? 'text' : null),
+		embedding: result?.embedding ?? null,
+		dim: result?.dim ?? null,
 		result,
 	};
 }

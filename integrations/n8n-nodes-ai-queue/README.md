@@ -14,11 +14,30 @@ n8n ── AI Queue node ──► gateway :8088 ──► NATS jobs.ai.process 
 |---|---|
 | **Run** | Kirim job dan tunggu jawabannya (default 300 detik). Inilah yang biasanya dipakai. |
 | **Submit** | Kirim job tanpa menunggu. Keluarannya `job_id` dengan status `queued`. |
+| **Embedding** | Ubah daftar teks menjadi vektor embedding dan tunggu hasilnya (0.2.0, butuh gateway V3). |
 | **Get** | Ambil status atau jawaban sebuah `job_id`, opsional sambil menunggu sampai selesai. |
 
 Input berupa **Prompt** tunggal atau **Messages** (riwayat chat system/user/assistant). Opsi yang tersedia:
 `Max Tokens` (default 1024), `Temperature`, `Top P`, `Top K`, `Seed`, `Stop Sequences`, `Presence/Frequency Penalty`,
 `System Prompt`, `Model`, `Metadata (JSON)`, `Custom Job ID`, `Fail on Job Failure`.
+
+### Job Kind (0.2.0)
+Field **Job Kind** memilih rute di gateway V3 (`coding`, `analysis`, …). Daftarnya dimuat dari `GET /v1/routes`
+dan dipilah per jenis: Run/Submit hanya menampilkan rute chat, Embedding hanya rute embedding. Untuk mengetik
+kind secara bebas, ubah field ke *Expression*.
+
+**Default Route** (nilai kosong) mengirim job tanpa `kind`, sehingga payload sama persis dengan node 0.1.x dan
+tetap jalan di gateway V2. Gateway yang belum punya `/v1/routes` atau tidak memakai routing hanya menampilkan
+Default Route. Kind yang tidak dikenal ditolak gateway dengan HTTP 400. Node tidak mengisi `schema_version`,
+karena gateway V3 mengisinya sendiri.
+
+### Embedding (0.2.0)
+Isi **Texts** dengan satu teks per baris, atau array JSON berisi string lewat expression, misalnya
+`={{ $json.chunks }}`. Baris kosong dibuang, dan maksimal 256 teks per job (gateway bisa membatasi lebih kecil
+lewat `EMBED_MAX_INPUTS` / `EMBED_MAX_INPUT_CHARS`). Opsi yang tersedia: `Model`, `Metadata (JSON)`,
+`Custom Job ID`, `Fail on Job Failure`. Keluarannya berisi `output_type: "embedding"`, `embedding` (satu vektor
+per teks, urutannya sama dengan input), dan `dim`. Hasil yang besar diambil gateway dari stream, jadi
+`result_stored: false` tetap normal.
 
 Keluaran per item:
 
@@ -33,6 +52,9 @@ Keluaran per item:
   "duration_ms": 4368,
   "attempts": 1,
   "error": null,
+  "output_type": "text",
+  "embedding": null,
+  "dim": null,
   "result": { "...": "hasil lengkap dari worker, termasuk metadata" }
 }
 ```
@@ -100,7 +122,8 @@ npm run dev       # n8n lokal dengan node ini, hot reload
 Logika gateway (long-poll, 503/Retry-After, 401/404) ada di `nodes/AiQueue/client.ts` dan diuji tanpa n8n.
 Node ini juga sudah diuji di n8n 2.49.9 terhadap gateway live. Skenario yang lulus: Run, Run ulang dengan ID
 sama (tersimpan, 14 ms), Submit lalu Get, Messages, job gagal (`max_tokens` 8) dengan dan tanpa error,
-key salah, serta tes credential.
+key salah, serta tes credential. Versi 0.2.0 (Job Kind, Embedding) baru diuji lewat `npm test`, dan pengujian di
+n8n live dilakukan saat rollout V3.
 
 ## Lisensi
 

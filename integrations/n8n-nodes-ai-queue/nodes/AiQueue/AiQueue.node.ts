@@ -2,8 +2,10 @@ import type {
 	IDataObject,
 	IExecuteFunctions,
 	IHttpRequestOptions,
+	ILoadOptionsFunctions,
 	INodeExecutionData,
 	INodeProperties,
+	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
 	JsonObject,
@@ -15,13 +17,18 @@ import {
 	type GatewayRequest,
 	type GatewayResponse,
 	JOB_ID_PATTERN,
+	applyKind,
 	generateJobId,
 	isTerminal,
+	kindOptions,
+	parseTexts,
 	toItem,
 	waitForJob,
 } from './client';
 
 const JOB_OPS = ['run', 'submit'];
+/** Operasi yang menunggu hasil sampai selesai. */
+const WAITING_OPS = ['run', 'embed'];
 
 const operationField: INodeProperties = {
 	displayName: 'Operation',
@@ -42,6 +49,12 @@ const operationField: INodeProperties = {
 			action: 'Submit an AI job',
 		},
 		{
+			name: 'Embedding',
+			value: 'embed',
+			description: 'Turn a list of texts into embedding vectors and wait for them',
+			action: 'Create embeddings',
+		},
+		{
 			name: 'Get',
 			value: 'get',
 			description: 'Get the status or answer of a job',
@@ -51,7 +64,39 @@ const operationField: INodeProperties = {
 	default: 'run',
 };
 
+const kindDescription =
+	'Route (job kind) on the gateway, loaded from GET /v1/routes. Default Route sends the job without a kind, exactly like version 0.1. Switch to Expression to type a kind by hand.';
+
 const jobFields: INodeProperties[] = [
+	{
+		displayName: 'Job Kind Name or ID',
+		name: 'kind',
+		type: 'options',
+		typeOptions: { loadOptionsMethod: 'getChatKinds' },
+		default: '',
+		displayOptions: { show: { operation: JOB_OPS } },
+		description: `${kindDescription} Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>`,
+	},
+	{
+		displayName: 'Job Kind Name or ID',
+		name: 'kind',
+		type: 'options',
+		typeOptions: { loadOptionsMethod: 'getEmbeddingKinds' },
+		default: '',
+		displayOptions: { show: { operation: ['embed'] } },
+		description: `${kindDescription} Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>`,
+	},
+	{
+		displayName: 'Texts',
+		name: 'texts',
+		type: 'string',
+		required: true,
+		typeOptions: { rows: 4 },
+		default: '',
+		displayOptions: { show: { operation: ['embed'] } },
+		description:
+			'One text per line, or a JSON array of strings from an expression. Empty lines are skipped; at most 256 texts per job.',
+	},
 	{
 		displayName: 'Job ID',
 		name: 'jobId',
@@ -124,7 +169,7 @@ const jobFields: INodeProperties[] = [
 		type: 'number',
 		typeOptions: { minValue: 1 },
 		default: 300,
-		displayOptions: { show: { operation: ['run'] } },
+		displayOptions: { show: { operation: WAITING_OPS } },
 		description:
 			'How long to wait for the answer. Reasoning models on a busy GPU can take minutes; the job keeps running if this runs out.',
 	},
@@ -243,6 +288,46 @@ const jobFields: INodeProperties[] = [
 			},
 		],
 	},
+	{
+		displayName: 'Options',
+		name: 'embedOptions',
+		type: 'collection',
+		placeholder: 'Add Option',
+		default: {},
+		displayOptions: { show: { operation: ['embed'] } },
+		options: [
+			{
+				displayName: 'Custom Job ID',
+				name: 'jobId',
+				type: 'string',
+				default: '',
+				description:
+					'Stable ID for idempotency: sending the same ID again returns the stored vectors instead of running the model twice. Empty generates one.',
+			},
+			{
+				displayName: 'Fail on Job Failure',
+				name: 'failOnJobFailure',
+				type: 'boolean',
+				default: true,
+				description:
+					'Whether a job that ends as failed (dead-lettered) should raise an error. Off returns it as an item with status "failed".',
+			},
+			{
+				displayName: 'Metadata (JSON)',
+				name: 'metadata',
+				type: 'json',
+				default: '{}',
+				description: 'Free-form object stored with the job and returned with the result',
+			},
+			{
+				displayName: 'Model',
+				name: 'model',
+				type: 'string',
+				default: '',
+				description: 'Embedding model name to request. Empty uses the worker default (LLM_MODEL).',
+			},
+		],
+	},
 ];
 
 /** Metadata dari UI (string JSON atau objek). Mengembalikan null bila bukan objek JSON yang valid. */
@@ -259,7 +344,9 @@ function parseMetadata(raw: unknown): IDataObject | null {
 	return value && typeof value === 'object' && !Array.isArray(value) ? (value as IDataObject) : null;
 }
 
-function buildJob(ctx: IExecuteFunctions, i: number, options: IDataObject): IDataObject & { job_id: string } {
+type Job = IDataObject & { job_id: string };
+
+function jobIdFrom(ctx: IExecuteFunctions, i: number, options: IDataObject): string {
 	const jobId = String(options.jobId ?? '').trim() || generateJobId();
 	if (!JOB_ID_PATTERN.test(jobId)) {
 		throw new NodeOperationError(
@@ -268,8 +355,47 @@ function buildJob(ctx: IExecuteFunctions, i: number, options: IDataObject): IDat
 			{ itemIndex: i },
 		);
 	}
+	return jobId;
+}
 
-	const job: IDataObject & { job_id: string } = { job_id: jobId };
+function metadataFrom(ctx: IExecuteFunctions, i: number, options: IDataObject): IDataObject {
+	const metadata = parseMetadata(options.metadata);
+	if (metadata === null) {
+		throw new NodeOperationError(ctx.getNode(), 'Metadata must be a JSON object', { itemIndex: i });
+	}
+	return {
+		source: 'n8n',
+		workflow_id: ctx.getWorkflow().id,
+		execution_id: ctx.getExecutionId(),
+		node: ctx.getNode().name,
+		...metadata,
+	};
+}
+
+/** `kind` dari UI; kosong = payload tidak berubah (kompatibel dengan gateway V2). */
+function withKind(ctx: IExecuteFunctions, i: number, job: Job): Job {
+	try {
+		return applyKind(job, ctx.getNodeParameter('kind', i, ''));
+	} catch (error) {
+		throw new NodeOperationError(ctx.getNode(), (error as Error).message, { itemIndex: i });
+	}
+}
+
+function buildEmbeddingJob(ctx: IExecuteFunctions, i: number, options: IDataObject): Job {
+	let input: string[];
+	try {
+		input = parseTexts(ctx.getNodeParameter('texts', i));
+	} catch (error) {
+		throw new NodeOperationError(ctx.getNode(), (error as Error).message, { itemIndex: i });
+	}
+	const job: Job = { job_id: jobIdFrom(ctx, i, options), task: 'embedding', input };
+	if (options.model) job.model = options.model;
+	job.metadata = metadataFrom(ctx, i, options);
+	return withKind(ctx, i, job);
+}
+
+function buildJob(ctx: IExecuteFunctions, i: number, options: IDataObject): Job {
+	const job: Job = { job_id: jobIdFrom(ctx, i, options) };
 	const inputType = ctx.getNodeParameter('inputType', i) as string;
 	if (inputType === 'messages') {
 		const collection = ctx.getNodeParameter('messages', i, {}) as { values?: IDataObject[] };
@@ -309,19 +435,26 @@ function buildJob(ctx: IExecuteFunctions, i: number, options: IDataObject): IDat
 			.slice(0, 8);
 	}
 	job.params = params;
+	job.metadata = metadataFrom(ctx, i, options);
+	return withKind(ctx, i, job);
+}
 
-	const metadata = parseMetadata(options.metadata);
-	if (metadata === null) {
-		throw new NodeOperationError(ctx.getNode(), 'Metadata must be a JSON object', { itemIndex: i });
+/** Opsi "Job Kind" dari gateway. Gateway lama (tanpa /v1/routes) atau gagal → hanya Default Route. */
+async function loadKinds(ctx: ILoadOptionsFunctions, task: 'chat' | 'embedding'): Promise<INodePropertyOptions[]> {
+	const credentials = await ctx.getCredentials('aiQueueApi');
+	const baseUrl = String(credentials.baseUrl ?? '').replace(/\/+$/, '');
+	let body: unknown = null;
+	try {
+		body = await ctx.helpers.httpRequestWithAuthentication.call(ctx, 'aiQueueApi', {
+			method: 'GET',
+			url: `${baseUrl}/v1/routes`,
+			json: true,
+			timeout: 10_000,
+		});
+	} catch {
+		body = null;
 	}
-	job.metadata = {
-		source: 'n8n',
-		workflow_id: ctx.getWorkflow().id,
-		execution_id: ctx.getExecutionId(),
-		node: ctx.getNode().name,
-		...metadata,
-	};
-	return job;
+	return kindOptions(body, task);
 }
 
 export class AiQueue implements INodeType {
@@ -332,7 +465,7 @@ export class AiQueue implements INodeType {
 		group: ['transform'],
 		version: [1],
 		subtitle: '={{$parameter["operation"]}}',
-		description: 'Run prompts on a local llama.cpp model through the ai-queue-worker job queue',
+		description: 'Run prompts or embeddings on local llama.cpp models through the ai-queue-worker job queue',
 		defaults: {
 			name: 'AI Queue',
 		},
@@ -346,6 +479,17 @@ export class AiQueue implements INodeType {
 			},
 		],
 		properties: [operationField, ...jobFields],
+	};
+
+	methods = {
+		loadOptions: {
+			async getChatKinds(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadKinds(this, 'chat');
+			},
+			async getEmbeddingKinds(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadKinds(this, 'embedding');
+			},
+		},
 	};
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
@@ -384,13 +528,15 @@ export class AiQueue implements INodeType {
 					const waitSeconds = this.getNodeParameter('waitSeconds', i, 0) as number;
 					view = await waitForJob(request, sleep, { jobId }, { waitSeconds });
 					failOnJobFailure = false;
-				} else if (JOB_OPS.includes(operation)) {
-					const options = this.getNodeParameter('options', i, {}) as IDataObject;
+				} else if (JOB_OPS.includes(operation) || operation === 'embed') {
+					const embed = operation === 'embed';
+					const options = this.getNodeParameter(embed ? 'embedOptions' : 'options', i, {}) as IDataObject;
 					failOnJobFailure = options.failOnJobFailure !== false;
-					const job = buildJob(this, i, options);
-					const waitSeconds = operation === 'run' ? (this.getNodeParameter('waitSeconds', i) as number) : 0;
+					const job = embed ? buildEmbeddingJob(this, i, options) : buildJob(this, i, options);
+					const waiting = WAITING_OPS.includes(operation);
+					const waitSeconds = waiting ? (this.getNodeParameter('waitSeconds', i) as number) : 0;
 					view = await waitForJob(request, sleep, { job }, { waitSeconds });
-					if (operation === 'run' && !isTerminal(view)) {
+					if (waiting && !isTerminal(view)) {
 						throw new NodeOperationError(
 							this.getNode(),
 							`Job ${view.job_id} is still ${view.status} after ${waitSeconds}s`,
