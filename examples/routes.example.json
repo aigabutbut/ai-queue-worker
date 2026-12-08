@@ -1,0 +1,7 @@
+{
+  "general":   {"subject": "jobs.ai.process",        "backend_id": "vm100-gptoss", "task": "chat"},
+  "heavy":     {"subject": "jobs.ai.heavy",          "backend_id": "pc-qwen",      "task": "chat"},
+  "analysis":  {"subject": "jobs.ai.kind.analysis",  "backend_id": "pc-qwen",      "task": "chat"},
+  "coding":    {"subject": "jobs.ai.kind.coding",    "backend_id": "pc-qwen",      "task": "chat"},
+  "embedding": {"subject": "jobs.ai.kind.embedding", "backend_id": "embed",        "task": "embedding"}
+}

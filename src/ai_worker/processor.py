@@ -157,6 +157,20 @@ class JobProcessor:
             return
 
         bind(job_id=job.job_id)
+        # 1b. Rute (V3): job ber-`kind` hanya untuk worker rute itu. Worker tanpa rute (tanpa WORKER_ROUTE dan
+        # tanpa tabel rute yang cocok dengan NATS_SUBJECT) menerima kind apa pun, seperti v2.0.0.
+        served = self._s.served_kind
+        if job.kind is not None and served is not None and job.kind != served:
+            log.warning("job untuk rute lain", extra={"kind": job.kind, "served_kind": served})
+            metrics.JOBS_FAILED.labels("wrong_route").inc()
+            await self._dead_letter(msg, job, "wrong_route", f"kind {job.kind!r} bukan rute worker ini ({served!r})",
+                                    0, delivery_count, stream_seq)
+            return
+        if job.is_embedding:
+            metrics.JOBS_FAILED.labels("unsupported_task").inc()
+            await self._dead_letter(msg, job, "unsupported_task", "task 'embedding' belum didukung worker ini",
+                                    0, delivery_count, stream_seq)
+            return
         if ctx["slot"] is not None:
             ctx["slot"].job_id = job.job_id
         if job.job_id in self._active_jobs:

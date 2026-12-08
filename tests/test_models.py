@@ -29,7 +29,7 @@ def test_messages_job():
     '{"job_id":"a","prompt":"x","params":{"max_tokens":101}}', # melebihi cap
     '{"job_id":"a","prompt":"x","params":{"grammar":"..."}}',  # param tak dikenal
     '{"job_id":"a","prompt":"x","params":{"temperature":5}}',
-    '{"job_id":"a","prompt":"x","schema_version":2}',
+    '{"job_id":"a","prompt":"x","schema_version":3}',
 ])
 def test_invalid_jobs(raw):
     with pytest.raises(InvalidJobError):
