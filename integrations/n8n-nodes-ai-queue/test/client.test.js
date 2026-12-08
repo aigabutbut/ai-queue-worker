@@ -3,9 +3,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
+	EMBED_MAX_INPUTS,
 	GatewayError,
+	InvalidInputError,
 	JOB_ID_PATTERN,
+	applyKind,
 	generateJobId,
+	kindOptions,
+	parseTexts,
 	toItem,
 	waitForJob,
 } = require('../dist/nodes/AiQueue/client.js');
@@ -151,4 +156,97 @@ test('toItem menaruh output dan metadata penting di level atas', () => {
 	assert.equal(item.attempts, 1);
 	assert.equal(item.result.model, 'm');
 	assert.equal(toItem({ ...queued }).output, null);
+});
+
+// ------------------------------------------------------------- V3: kind + embedding
+
+test('applyKind: kosong tidak mengubah payload sama sekali (kompatibel gateway V2)', () => {
+	for (const kind of ['', '   ', undefined, null]) {
+		const out = applyKind(job, kind);
+		assert.equal(out, job, 'objek yang sama, bukan salinan');
+		assert.deepEqual(Object.keys(out), ['job_id', 'prompt', 'params']);
+		assert.equal('schema_version' in out, false);
+	}
+});
+
+test('applyKind: kind valid ditempel tanpa schema_version, kind tidak valid ditolak', () => {
+	const out = applyKind(job, ' analysis ');
+	assert.deepEqual(out, { ...job, kind: 'analysis' });
+	assert.equal(job.kind, undefined, 'job asli tidak diubah');
+	assert.equal('schema_version' in out, false, 'gateway V3 mengisi schema_version sendiri');
+	for (const bad of ['Coding', 'a', '9x', 'has_underscore', 'x'.repeat(33)]) {
+		assert.throws(() => applyKind(job, bad), InvalidInputError, bad);
+	}
+});
+
+test('parseTexts: satu teks per baris, baris kosong dibuang', () => {
+	assert.deepEqual(parseTexts('satu\r\n\n  dua  \n'), ['satu', '  dua  ']);
+});
+
+test('parseTexts: array JSON (string atau array asli dari expression)', () => {
+	assert.deepEqual(parseTexts('["a", "b\\nc"]'), ['a', 'b\nc']);
+	assert.deepEqual(parseTexts(['x', '', 'y']), ['x', 'y']);
+});
+
+test('parseTexts: input tidak valid ditolak dengan pesan jelas', () => {
+	const cases = [
+		['', /at least one/],
+		['\n \n', /at least one/],
+		['[1, 2]', /must be a string/],
+		['[not json', /could not be parsed/],
+		[Array(EMBED_MAX_INPUTS + 1).fill('t'), /Too many texts/],
+	];
+	for (const [raw, pattern] of cases) {
+		assert.throws(() => parseTexts(raw), (err) => err instanceof InvalidInputError && pattern.test(err.message));
+	}
+	assert.equal(parseTexts(Array(EMBED_MAX_INPUTS).fill('t')).length, EMBED_MAX_INPUTS);
+});
+
+const routesBody = {
+	routing: true,
+	default_kind: 'general',
+	routes: [
+		{ kind: 'analysis', subject: 'jobs.ai.kind.analysis', backend_id: 'pc-qwen', task: 'chat' },
+		{ kind: 'embed', subject: 'jobs.ai.kind.embed', backend_id: 'pc-embed', task: 'embedding' },
+		{ kind: 'general', subject: 'jobs.ai.process', backend_id: 'vm-gptoss', task: 'chat' },
+	],
+};
+
+test('kindOptions: rute dipilah per task, Default Route selalu pertama', () => {
+	const chat = kindOptions(routesBody, 'chat');
+	assert.deepEqual(chat.map((o) => o.value), ['', 'analysis', 'general']);
+	assert.match(chat[2].description, /backend vm-gptoss, default/);
+	assert.deepEqual(kindOptions(routesBody, 'embedding').map((o) => o.value), ['', 'embed']);
+});
+
+test('kindOptions: gateway tanpa routing / gateway lama / respons aneh → hanya Default Route', () => {
+	for (const body of [{ routing: false, default_kind: null, routes: [] }, null, '<html>', { routes: [null, { kind: 5 }] }]) {
+		assert.deepEqual(kindOptions(body).map((o) => o.value), ['']);
+	}
+});
+
+test('toItem: hasil embedding menaruh embedding dan dim di level atas', () => {
+	const vectors = [[0.1, 0.2], [0.3, 0.4]];
+	const view = {
+		job_id: 'e-1',
+		status: 'completed',
+		attempts: 1,
+		error: null,
+		result: { job_id: 'e-1', output: '', output_type: 'embedding', embedding: vectors, dim: 2, model: 'e5' },
+	};
+	const item = toItem(view);
+	assert.equal(item.output_type, 'embedding');
+	assert.deepEqual(item.embedding, vectors);
+	assert.equal(item.dim, 2);
+	assert.equal(toItem(done).output_type, 'text', 'hasil worker lama tanpa output_type = text');
+	assert.equal(toItem(queued).output_type, null);
+});
+
+test('embedding: job dikirim apa adanya dan hasil besar dari stream diterima', async () => {
+	const ejob = applyKind({ job_id: 'e-2', task: 'embedding', input: parseTexts('a\nb') }, 'embed');
+	const result = { job_id: 'e-2', output: '', output_type: 'embedding', embedding: [[1], [2]], dim: 1 };
+	const g = fakeGateway([{ statusCode: 200, body: { job_id: 'e-2', status: 'completed', result_stored: false, result } }]);
+	const view = await waitForJob(g.request, g.sleep, { job: ejob }, { waitSeconds: 60, now: g.now });
+	assert.deepEqual(g.calls[0].body, { job_id: 'e-2', task: 'embedding', input: ['a', 'b'], kind: 'embed' });
+	assert.equal(toItem(view).dim, 1);
 });
