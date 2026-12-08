@@ -5,13 +5,19 @@ Aturan:
 * DLQ: publish (tunggu PubAck) → KV `failed` → term. Publish gagal → nak, tidak pernah term.
 * Retry HTTP (llm_attempt) terjadi di dalam satu delivery; retry delivery (attempts di KV)
   lewat nak(delay) dan dibatasi MAX_PROCESSING_ATTEMPTS.
+* Pagar: setelah klaim, SETIAP tulis status (renew lease, retry_wait, completed, failed) memakai CAS
+  terhadap revisi KV terakhir yang ditulis worker ini. CAS gagal = kepemilikan hilang (worker lain sudah
+  mengambil alih): jangan tulis KV, jangan kirim ke sink, buang hasil, `nak` tanpa delay.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from . import metrics
@@ -30,7 +36,7 @@ from .gate import LLMGate
 from .heartbeat import Heartbeat
 from .llm_client import LLMResponse
 from .log import bind, unbind
-from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, parse_job, utcnow
 from .sinks import ResultSink
 from .state import JobStateStore
 
@@ -55,6 +61,17 @@ class JsMsg(Protocol):
     async def in_progress(self) -> None: ...
 
 
+@dataclass
+class JobLease:
+    """Kepemilikan job oleh worker ini: revisi KV terakhir yang ia tulis adalah token pagarnya."""
+
+    job_id: str
+    state: JobState  # state `processing` terakhir yang ditulis (dasar renew)
+    revision: int
+    fenced: bool = False  # True = revisi sudah berubah oleh pihak lain; jangan tulis apa pun lagi
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 def _delivery_info(msg: JsMsg) -> tuple[int, int | None]:
     try:
         md = msg.metadata
@@ -75,8 +92,10 @@ class JobProcessor:
         alerter: TelegramAlerter | MultiAlerter,
         llm_semaphore: asyncio.Semaphore | None = None,
         gate: LLMGate | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._s = settings
+        self._clock = clock
         self._store = store
         self._llm = llm
         self._sink = sink
@@ -96,9 +115,9 @@ class JobProcessor:
         delivery_count, stream_seq = _delivery_info(msg)
         token = bind(delivery_count=delivery_count, stream_seq=stream_seq)
         metrics.ACTIVE_JOBS.inc()
-        ctx: dict[str, Any] = {"job_id": None, "claimed": False, "attempts": 0, "timeouts": 0}
+        ctx: dict[str, Any] = {"job_id": None, "lease": None, "attempts": 0, "timeouts": 0}
         try:
-            async with Heartbeat(msg, self._s.heartbeat_interval):
+            async with Heartbeat(msg, self._s.heartbeat_interval, on_beat=lambda: self._renew(ctx["lease"])):
                 await self._process(msg, delivery_count, stream_seq, ctx)
         except asyncio.CancelledError:
             log.warning("pemrosesan dibatalkan (shutdown), job dikembalikan ke antrean")
@@ -138,6 +157,11 @@ class JobProcessor:
         # 2. Idempotency.
         state, revision = await self._store.get(job.job_id)
         if state is not None:
+            if not state.status_known:
+                # Status dari versi worker yang lebih baru (mis. `cancelled`): jangan disentuh.
+                log.warning("status job tidak dikenal, job tidak disentuh", extra={"status": str(state.status)})
+                await msg.nak(delay=self._s.nats_nak_delay_max)
+                return
             if state.status == JobStatus.COMPLETED:
                 await self._replay_completed(job, state)
                 await msg.ack()
@@ -148,9 +172,13 @@ class JobProcessor:
                 await msg.ack()
                 metrics.JOBS_PROCESSED.labels("duplicate").inc()
                 return
-            if state.lease_active() and state.worker_id != self.worker_id:
-                log.info("job sedang diklaim worker lain", extra={"owner": state.worker_id})
-                await msg.nak(delay=self._s.nak_delay(1))
+            now = self._clock()
+            if state.lease_active(now) and state.worker_id != self.worker_id:
+                # Tunggu kira-kira sampai lease habis: pemilik yang hidup memperpanjangnya, pemilik yang mati
+                # kehilangannya dalam ±JOB_LEASE_SECONDS, jadi hanya 1–2 delivery yang terpakai.
+                delay = min(state.lease_until - now + random.uniform(0, 1), self._s.nats_nak_delay_max)
+                log.info("job sedang diklaim worker lain", extra={"owner": state.worker_id, "retry_in_s": delay})
+                await msg.nak(delay=delay)
                 return
 
         attempts = (state.attempts if state else 0) + 1
@@ -160,7 +188,7 @@ class JobProcessor:
             worker_id=self.worker_id,
             attempts=attempts,
             timeouts=timeouts,
-            lease_until=time.time() + self._s.lease_seconds,
+            lease_until=self._clock() + self._s.lease_seconds,
         )
         try:
             revision = await self._store.claim(job.job_id, claim, revision)
@@ -168,7 +196,8 @@ class JobProcessor:
             log.info("klaim job kalah (CAS), ditunda")
             await msg.nak(delay=self._s.nak_delay(1))
             return
-        ctx.update(claimed=True, attempts=attempts, timeouts=timeouts)
+        lease = JobLease(job.job_id, claim, revision)
+        ctx.update(lease=lease, attempts=attempts, timeouts=timeouts)
         bind(attempt=attempts)
         log.info("job diklaim, mulai diproses")
 
@@ -179,15 +208,15 @@ class JobProcessor:
         except LLMQueueTimeoutError as exc:
             # Bukan kegagalan job: kapasitas GPU penuh. Attempt tidak dihitung.
             log.warning("slot inference penuh, job ditunda", extra={"error": str(exc)})
-            await self._release(job.job_id, attempts - 1, str(exc), timeouts)
-            await msg.nak(delay=self._s.nak_delay(1))
+            owned = await self._release(lease, attempts - 1, str(exc), timeouts)
+            await msg.nak(delay=self._s.nak_delay(1) if owned else None)
             return
         except PermanentJobError as exc:
             log.error("job gagal permanen", extra={"error": str(exc)})
             metrics.JOBS_FAILED.labels("permanent").inc()
             self._alerter.record_failure(job.job_id, "permanent")
             await self._dead_letter(msg, job, "permanent_failure", str(exc), attempts, delivery_count,
-                                    stream_seq)
+                                    stream_seq, lease)
             return
         except (TransientLLMError, JobTimeoutError) as exc:
             is_timeout = isinstance(exc, JobTimeoutError)
@@ -200,8 +229,8 @@ class JobProcessor:
                 self.gate.mark_down(str(exc))
                 log.warning("llama.cpp tidak tersedia, job ditunda (tidak dihitung sebagai percobaan)",
                             extra={"error": str(exc)})
-                await self._release(job.job_id, attempts - 1, str(exc), timeouts)
-                await msg.nak(delay=self._s.llm_unavailable_nak_delay)
+                owned = await self._release(lease, attempts - 1, str(exc), timeouts)
+                await msg.nak(delay=self._s.llm_unavailable_nak_delay if owned else None)
                 metrics.JOBS_PROCESSED.labels("deferred").inc()
                 return
             reason = "timeout" if is_timeout else "llm_unavailable"
@@ -218,12 +247,12 @@ class JobProcessor:
             if exhausted:
                 log.error("percobaan habis, job ke DLQ", extra={"error": error})
                 await self._dead_letter(msg, job, f"retries_exhausted:{reason}", error, attempts,
-                                        delivery_count, stream_seq)
+                                        delivery_count, stream_seq, lease)
             else:
                 delay = self._s.nak_delay(attempts)
                 log.warning("job gagal sementara, nak", extra={"error": error, "retry_in_s": delay})
-                await self._release(job.job_id, attempts, error, timeouts)
-                await msg.nak(delay=delay)
+                owned = await self._release(lease, attempts, error, timeouts)
+                await msg.nak(delay=delay if owned else None)
                 metrics.JOBS_PROCESSED.labels("retried").inc()
             return
 
@@ -240,7 +269,10 @@ class JobProcessor:
             worker_id=self.worker_id,
             metadata=job.metadata,
         )
-        await self._store.put(job.job_id, self._completed_state(result, attempts))
+        if not await self._write_fenced(lease, self._completed_state(result, attempts), "completed"):
+            # Worker lain sudah memegang job: hasil ini dibuang, pemilik baru yang menyelesaikan.
+            await msg.nak(delay=None)
+            return
         await self._sink.deliver(result)
         await msg.ack()
         metrics.JOBS_PROCESSED.labels("completed").inc()
@@ -296,17 +328,62 @@ class JobProcessor:
         except Exception:
             return False
 
-    async def _release(self, job_id: str, attempts: int, error: str, timeouts: int = 0) -> None:
-        """Lepas lease agar redelivery (worker mana pun) bisa langsung mengklaim."""
+    # ---------------------------------------------------------------- pagar
+    async def _write_fenced(self, lease: JobLease, state: JobState, stage: str) -> bool:
+        """Tulis `state` dengan CAS terhadap revisi milik worker ini. False = kepemilikan sudah hilang.
+
+        Error lain (NATS putus, dsb.) diteruskan ke pemanggil.
+        """
+        async with lease.lock:
+            if lease.fenced:
+                return False
+            try:
+                lease.revision = await self._store.update(lease.job_id, state, lease.revision)
+            except ClaimConflictError:
+                self._mark_fenced(lease, stage)
+                return False
+            return True
+
+    def _mark_fenced(self, lease: JobLease, stage: str) -> None:
+        lease.fenced = True
+        metrics.FENCED.labels(stage).inc()
+        log.warning("kepemilikan job hilang (revisi KV berubah), tulis status & hasil dibuang",
+                    extra={"stage": stage})
+
+    async def _renew(self, lease: JobLease | None) -> None:
+        """Dipanggil heartbeat: perpanjang `lease_until` (CAS). NATS putus → dicoba lagi detak berikutnya."""
+        if lease is None or lease.fenced:
+            return
+        renewed = lease.state.model_copy(update={"lease_until": self._clock() + self._s.lease_seconds,
+                                                 "updated_at": utcnow()})
         try:
-            await self._store.put(job_id, JobState(status=JobStatus.RETRY_WAIT, worker_id=self.worker_id,
-                                                   attempts=max(0, attempts), timeouts=timeouts,
-                                                   error=error[:1000]))
+            if await self._write_fenced(lease, renewed, "renew"):
+                lease.state = renewed
+        except Exception as exc:
+            log.warning("gagal memperpanjang lease KV, dicoba lagi", extra={"error": repr(exc)})
+
+    async def _release(self, lease: JobLease, attempts: int, error: str, timeouts: int = 0) -> bool:
+        """Lepas lease agar redelivery (worker mana pun) bisa langsung mengklaim.
+
+        Return False jika kepemilikan sudah hilang (pemanggil lalu `nak` tanpa delay).
+        """
+        try:
+            return await self._write_fenced(
+                lease,
+                JobState(status=JobStatus.RETRY_WAIT, worker_id=self.worker_id, attempts=max(0, attempts),
+                         timeouts=timeouts, error=error[:1000]),
+                "retry_wait")
         except Exception as exc:  # lease akan kedaluwarsa sendiri
             log.warning("gagal melepas lease KV", extra={"error": repr(exc)})
+            return True
 
     async def _dead_letter(self, msg: JsMsg, job: JobRequest | None, reason: str, error: str,
-                           attempts: int, delivery_count: int, stream_seq: int | None) -> None:
+                           attempts: int, delivery_count: int, stream_seq: int | None,
+                           lease: JobLease | None = None) -> None:
+        if lease is not None and lease.fenced:
+            # Sudah diketahui bukan pemilik lagi: jangan terbitkan DLQ untuk job milik worker lain.
+            await msg.nak(delay=None)
+            return
         letter = DeadLetter(
             job_id=job.job_id if job else None,
             reason=reason,
@@ -325,10 +402,12 @@ class JobProcessor:
             self._alerter.notify("dlq_publish_failed", f"❗ Publish DLQ gagal untuk job={letter.job_id}: {exc!r}")
             await msg.nak(delay=self._s.nak_delay(max(1, attempts)))
             return
-        if job is not None:
+        if lease is not None:
+            failed = JobState(status=JobStatus.FAILED, worker_id=self.worker_id, attempts=attempts,
+                              error=f"{reason}: {error}"[:1000])
             try:
-                await self._store.put(job.job_id, JobState(status=JobStatus.FAILED, worker_id=self.worker_id,
-                                                           attempts=attempts, error=f"{reason}: {error}"[:1000]))
+                # Pagar gagal di sini tetap di-term: DLQ sudah terbit (sama seperti v1).
+                await self._write_fenced(lease, failed, "failed")
             except Exception as exc:  # DLQ sudah aman; status KV hanya optimisasi
                 log.warning("gagal menulis status failed ke KV", extra={"error": repr(exc)})
         await msg.term()
@@ -337,9 +416,9 @@ class JobProcessor:
 
     async def _on_cancel(self, msg: JsMsg, ctx: dict[str, Any]) -> None:
         async def cleanup() -> None:
-            if ctx["claimed"] and ctx["job_id"]:
+            if ctx["lease"] is not None:
                 # Attempt tidak dihitung: dibatalkan karena shutdown, bukan karena gagal.
-                await self._release(ctx["job_id"], ctx["attempts"] - 1, "dibatalkan saat shutdown",
+                await self._release(ctx["lease"], ctx["attempts"] - 1, "dibatalkan saat shutdown",
                                     ctx["timeouts"])
             await self._safe_nak(msg, None)
 

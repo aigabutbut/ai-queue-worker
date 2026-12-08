@@ -1,10 +1,14 @@
-"""Kirim `in_progress()` berkala agar JetStream tidak redeliver pesan yang masih diproses."""
+"""Kirim `in_progress()` berkala agar JetStream tidak redeliver pesan yang masih diproses.
+
+Opsional `on_beat` dipanggil sesudahnya pada setiap detak (worker memakainya untuk memperpanjang lease KV job).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 log = logging.getLogger(__name__)
@@ -15,8 +19,10 @@ class SupportsInProgress(Protocol):
 
 
 class Heartbeat:
-    def __init__(self, msg: SupportsInProgress, interval: float) -> None:
+    def __init__(self, msg: SupportsInProgress, interval: float,
+                 on_beat: Callable[[], Awaitable[None]] | None = None) -> None:
         self._msg = msg
+        self._on_beat = on_beat
         self._interval = interval
         self._task: asyncio.Task[None] | None = None
 
@@ -27,6 +33,11 @@ class Heartbeat:
                 await self._msg.in_progress()
             except Exception as exc:  # koneksi putus sesaat — coba lagi di interval berikut
                 log.warning("heartbeat in_progress gagal", extra={"error": repr(exc)})
+            if self._on_beat is not None:
+                try:
+                    await self._on_beat()
+                except Exception as exc:  # pemanggil menangani errornya sendiri; ini jaring pengaman
+                    log.warning("heartbeat on_beat gagal", extra={"error": repr(exc)})
 
     def start(self) -> None:
         if self._task is None:

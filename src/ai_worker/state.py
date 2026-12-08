@@ -40,5 +40,10 @@ class JobStateStore:
         except KeyWrongLastSequenceError as exc:
             raise ClaimConflictError(f"revisi KV untuk {job_id} berubah") from exc
 
+    async def update(self, job_id: str, state: JobState, last: int) -> int:
+        """Tulis berpagar: gagal (ClaimConflictError) jika revisi bukan lagi `last` milik penulis."""
+        return await self.claim(job_id, state, last)
+
     async def put(self, job_id: str, state: JobState) -> int:
+        """Tulis tanpa CAS. Hanya untuk producer (gateway) / tes, jangan dipakai worker setelah klaim."""
         return await self._kv.put(job_id, state.model_dump_json().encode())
