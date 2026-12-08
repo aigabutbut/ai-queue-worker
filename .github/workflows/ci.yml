@@ -146,6 +146,11 @@ jobs:
           test "$(replicas)" = "0"
           test "$(WORKER_B_REPLICAS=1 replicas)" = "1"
           WORKER_B_REPLICAS=1 docker compose -f docker-compose.portainer.yml config --quiet
+          # Stack jalur berat (web editor): worker-route (rute V3 tambahan) mati secara default.
+          heavy() { IMAGE_TAG=ci docker compose -f deploy/portainer-heavy.yml config --format json \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin)["services"]["worker-route"]; print(r["deploy"]["replicas"], r["environment"]["NATS_SUBJECT"])'; }
+          test "$(heavy)" = "0 jobs.ai.kind.analysis"
+          test "$(EXTRA_ROUTE=coding EXTRA_ROUTE_REPLICAS=1 heavy)" = "1 jobs.ai.kind.coding"
 
   n8n-node:
     name: n8n community node
