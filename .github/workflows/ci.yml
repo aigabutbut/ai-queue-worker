@@ -156,6 +156,7 @@ jobs:
             | python3 -c 'import json,sys; w=json.load(sys.stdin)["services"]["worker"]; e=w["environment"]; print(w["deploy"]["replicas"], e["WORKER_ROUTE"], e["NATS_SUBJECT"], e["NATS_DURABLE"], e["WORKER_ID"], e["NATS_USER"])'; }
           test "$(ROUTE=embedding route)" = "1 embedding jobs.ai.kind.embedding ai-queue-worker-embedding ai-embedding-worker aiq-worker"
           test "$(ROUTE=embedding ROUTE_WORKER_ID=emb-1 ROUTE_REPLICAS=0 route)" = "0 embedding jobs.ai.kind.embedding ai-queue-worker-embedding emb-1 aiq-worker"
+          test "$(ROUTE=cloud-analysis ROUTE_SUBJECT=jobs.ai.cloud.analysis route)" = "1 cloud-analysis jobs.ai.cloud.analysis ai-queue-worker-cloud-analysis ai-cloud-analysis-worker aiq-worker"
           ! IMAGE_TAG=ci docker compose -f deploy/portainer-route.yml config --quiet 2>/dev/null   # tanpa ROUTE → gagal
           # NATS auth (Langkah 7b): tiap service punya user sendiri; password kosong selama mode open.
           login() { python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; print(" ".join(n + "=" + s[n]["environment"]["NATS_USER"] + ":" + (s[n]["environment"]["NATS_PASSWORD"] or "-") for n in sys.argv[1:]))' "$@"; }

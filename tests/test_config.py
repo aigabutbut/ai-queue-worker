@@ -33,6 +33,8 @@ def test_env_file_loading(tmp_path, monkeypatch):
     {"telegram_bot_token": "x"},
     {"llm_default_max_tokens": 9000},
     {"log_level": "verbose"},
+    {"llm_health_path": "health"},
+    {"llm_health_path": "http://x/health"},
 ])
 def test_invalid_combinations(kwargs):
     with pytest.raises(ValidationError):
@@ -48,3 +50,10 @@ def test_secret_not_in_repr():
     s = make_settings(telegram_bot_token="123:SECRET", telegram_chat_id="42")
     assert "SECRET" not in repr(s)
     assert s.telegram_enabled
+
+
+def test_backend_health_defaults_and_override():
+    s = make_settings()
+    assert s.llm_health_path == "/health" and s.llm_503_is_loading is True
+    s = make_settings(llm_health_path=" /api/health ", llm_503_is_loading=False)
+    assert s.llm_health_path == "/api/health" and s.llm_503_is_loading is False

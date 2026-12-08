@@ -94,7 +94,8 @@ class LlamaClient:
         if resp.status_code in RETRYABLE_STATUS:
             raise TransientLLMError(
                 f"llama.cpp HTTP {resp.status_code}: {resp.text[:200]}", retry_after=_retry_after(resp),
-                unavailable=resp.status_code == 503,  # llama-server: model sedang dimuat
+                # llama-server: 503 = model sedang dimuat. Proxy cloud: 503 = upstream gagal (LLM_503_IS_LOADING=false).
+                unavailable=resp.status_code == 503 and self._s.llm_503_is_loading,
             )
         if resp.status_code >= 400:
             raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}")
@@ -207,9 +208,9 @@ class LlamaClient:
         return len(data) if isinstance(data, list) and data else None
 
     async def health_check(self) -> bool:
-        """llama.cpp `/health` → 200 jika model siap (503 saat loading)."""
+        """`GET LLM_HEALTH_PATH` → 200 jika backend siap (llama.cpp `/health`: 503 saat loading)."""
         try:
-            resp = await self._client.get("/health", timeout=self._s.llm_connect_timeout)
+            resp = await self._client.get(self._s.llm_health_path, timeout=self._s.llm_connect_timeout)
             return resp.status_code == 200
         except httpx.HTTPError:
             return False

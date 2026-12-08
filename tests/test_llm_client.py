@@ -112,3 +112,25 @@ async def test_truncated_but_nonempty_answer_is_kept():
     llm, _ = client_with(lambda r, n: httpx.Response(200, json=_body("jawaban terpotong", "length")))
     resp = await llm.chat(a_job(max_tokens=8))
     assert resp.content == "jawaban terpotong" and resp.finish_reason == "length"
+
+
+async def test_health_check_custom_path():
+    llm, seen = client_with(lambda r, n: httpx.Response(200 if r.url.path == "/api/health" else 404),
+                            llm_health_path="/api/health")
+    assert await llm.health_check() is True
+    assert seen[0].url.path == "/api/health"
+
+
+async def test_health_check_default_path_is_llama():
+    llm, seen = client_with(lambda r, n: httpx.Response(200))
+    await llm.health_check()
+    assert seen[0].url.path == "/health"
+
+
+async def test_503_is_plain_transient_when_not_loading():
+    # Proxy cloud (9router): 503 = upstream gagal → bukan "llama memuat model", job dihitung & di-backoff.
+    llm, seen = client_with(lambda r, n: httpx.Response(503, json={"error": "all providers failed"}),
+                            llm_max_retries=1, llm_503_is_loading=False)
+    with pytest.raises(TransientLLMError) as ei:
+        await llm.chat(a_job())
+    assert ei.value.unavailable is False and len(seen) == 2

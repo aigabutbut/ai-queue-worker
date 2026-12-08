@@ -100,6 +100,11 @@ class Settings(BaseSettings):
     llm_max_tokens_cap: int = Field(default=4096, ge=1)
     llm_default_max_tokens: int = Field(default=1024, ge=1)
     llm_health_interval: float = Field(default=30.0, ge=1)
+    # Path health backend. llama.cpp: /health. Proxy OpenAI-compatible (mis. 9router: /api/health) bisa berbeda.
+    llm_health_path: str = "/health"
+    # llama.cpp mengembalikan 503 saat memuat model → job ditunda tanpa menghitung percobaan. Proxy cloud memakai
+    # 503 untuk "upstream gagal"; set false agar 503 menjadi error transient biasa (dihitung, backoff, gate tetap).
+    llm_503_is_loading: bool = True
     llm_health_fail_threshold: int = Field(default=3, ge=1)
     llm_unavailable_nak_delay: float = Field(default=10.0, ge=0)
     llm_down_poll_interval: float = Field(default=2.0, gt=0)
@@ -159,6 +164,14 @@ class Settings(BaseSettings):
         v = v.rstrip("/")
         if v.endswith("/v1"):
             v = v[: -len("/v1")]
+        return v
+
+    @field_validator("llm_health_path")
+    @classmethod
+    def _health_path(cls, v: str) -> str:
+        v = v.strip()
+        if not v.startswith("/") or "://" in v or any(c.isspace() for c in v):
+            raise ValueError(f"LLM_HEALTH_PATH harus path absolut, mis. /health: {v!r}")
         return v
 
     @model_validator(mode="after")
