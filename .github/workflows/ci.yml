@@ -140,6 +140,12 @@ jobs:
           cp .env.example stack.env
           docker compose -f docker-compose.portainer.yml config --quiet
           docker compose -f docker-compose.portainer.yml -f docker-compose.nats.yml config --quiet
+          # worker-b (v2) mati secara default dan menyala dengan WORKER_B_REPLICAS=1.
+          replicas() { docker compose -f docker-compose.portainer.yml config --format json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["worker-b"]["deploy"]["replicas"])'; }
+          test "$(replicas)" = "0"
+          test "$(WORKER_B_REPLICAS=1 replicas)" = "1"
+          WORKER_B_REPLICAS=1 docker compose -f docker-compose.portainer.yml config --quiet
 
   n8n-node:
     name: n8n community node

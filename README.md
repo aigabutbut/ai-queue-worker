@@ -230,6 +230,19 @@ Portainer → Registries.
 4. Update: push ke `main` → tunggu CI hijau → di Stack klik **Pull and redeploy** (atau aktifkan
    *GitOps updates*). Pin versi tertentu dengan variabel `IMAGE_TAG=sha-<commit>`.
 
+**Instance kedua (v2).** Compose berisi service `worker-b` yang mati secara default (`WORKER_B_REPLICAS=0`).
+Untuk menyalakannya di stack yang sama:
+
+1. Backup Environment stack dulu.
+2. Di `stack.env` set `WORKER_ID` eksplisit (untuk `worker`), `SLOT_POOL_ENABLED=true`, `BACKEND_ID` (sama untuk
+   kedua instance bila backend-nya sama, mis. `vm100-gptoss`), dan `NATS_MAX_ACK_PENDING` = Σ
+   `WORKER_CONCURRENCY` kedua instance.
+3. Set `WORKER_B_REPLICAS=1`, `WORKER_B_ID` (default `worker-b`), dan `METRICS_B_HOST_PORT` (default 9118;
+   harus beda per stack di host yang sama), lalu **Pull and redeploy**.
+
+`worker-b` selalu menyalakan slot pool; tanpa `BACKEND_ID` ia menolak start (exit 2). Rollback: set
+`WORKER_B_REPLICAS=0` dan kembalikan env dari backup. Lihat [Menjalankan beberapa instance](#menjalankan-beberapa-instance).
+
 Belum punya NATS? Tambahkan `docker-compose.nats.yml` di **Additional paths** stack: NATS 2.12.7 dengan
 JetStream (volume `ai-queue-worker-nats-data`, port 4222 + monitoring 8222), lalu set
 `NATS_URL=nats://nats:4222` dan `NATS_CREATE_STREAM_IF_MISSING=true`.
@@ -303,6 +316,13 @@ OUTAGE_SECONDS=90 python scripts/resilience_homelab.py outage
 | `outage` | llama.cpp mati `OUTAGE_SECONDS`: job ditunda (attempt tidak bertambah), selesai setelah pulih |
 | `tokens` | `max_tokens` sangat kecil: tidak ada job `completed` berjawaban kosong; yang gagal masuk DLQ dengan pesan `max_tokens` |
 | `persist` | restart NATS + worker: status/hasil di KV, file hasil, dan consumer tetap utuh |
+| `mconc` | v2: 12 job ke dua instance, slot terpakai (KV) & inference aktif Σ instance ≤ kapasitas backend, kerja terbagi |
+| `mdup` | v2: `job_id` sama dikirim 6× ke dua instance → tepat satu inference |
+| `mslot` | v2: pemegang slot di-SIGKILL → job tetap selesai tanpa DLQ, tidak ada slot bocor |
+| `moutage` | v2: dua instance + llama.cpp mati `MULTI_OUTAGE_SECONDS` (90) → semua job selesai, attempt tidak dihitung |
+
+Skenario `m*` butuh instance kedua (`RT_WORKER_B=<container>`, `RT_METRICS_B_PORT`, `RT_BACKEND_ID`); tanpa
+`RT_WORKER_B` skenario itu dilewati dan skenario lama menjumlahkan metric satu instance saja.
 
 Target wajib diatur lewat env `RT_HOST`, `RT_VMID`, `RT_LLAMA_CTR` (opsional lainnya: lihat docstring
 skrip). Hasil terakhir

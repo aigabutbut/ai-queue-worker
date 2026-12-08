@@ -45,6 +45,47 @@ services:
     # aktifkan bagian ini (dan `networks:` di bawah) lalu pakai nama container-nya di NATS_URL/LLM_BASE_URL.
     # networks: [default, empire]
 
+  # Instance kedua (v2, multi-instance). Mati secara default: set WORKER_B_REPLICAS=1 untuk menyalakannya.
+  # Wajib di stack.env saat aktif: WORKER_ID eksplisit untuk `worker` (bukan hostname), BACKEND_ID (sama untuk
+  # kedua instance bila backend-nya sama), SLOT_POOL_ENABLED=true, dan NATS_MAX_ACK_PENDING = Σ WORKER_CONCURRENCY.
+  # Tanpa BACKEND_ID, worker-b menolak start (exit 2) agar dua instance tidak melampaui slot backend.
+  worker-b:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG:-latest}
+    pull_policy: always
+    env_file:
+      - path: stack.env
+        required: false
+    environment:
+      WORKER_ID: ${WORKER_B_ID:-worker-b}
+      SLOT_POOL_ENABLED: "true"
+      OUTPUT_DIR: /data/results
+      ALIVE_FILE: /tmp/worker.alive
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 75s
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - results:/data/results
+    ports:
+      - "${METRICS_B_HOST_PORT:-9118}:9108"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      replicas: ${WORKER_B_REPLICAS:-0}
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # HTTP gateway untuk n8n / klien tanpa NATS (image sama, entrypoint berbeda).
   gateway:
     image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG:-latest}
