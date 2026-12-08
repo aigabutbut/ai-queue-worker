@@ -7,8 +7,11 @@
 #   IMAGE_TAG, NATS_URL, ROUTE=<kind>, LLM_BASE_URL, ROUTES_JSON=<tabel rute yang sama dengan gateway>
 #   SLOT_POOL_ENABLED=true  BACKEND_ID=<id backend, sama dengan rute di ROUTES_JSON>  LLM_BACKEND_SLOTS=<slot>
 # Opsional: LLM_API_KEY, LLM_MODEL, ROUTE_WORKER_ID, ROUTE_REPLICAS (default 1), ROUTE_METRICS_PORT (default 9112),
-#   NATS_WORKER_PASSWORD (bila NATS memakai NATS_AUTH_MODE=auth; sama dengan stack utama).
-# Subject & durable diturunkan dari ROUTE: jobs.ai.kind.<ROUTE> / ai-queue-worker-<ROUTE>. Worker gagal start bila
+#   NATS_WORKER_PASSWORD (bila NATS memakai NATS_AUTH_MODE=auth; sama dengan stack utama),
+#   ROUTE_SUBJECT (default jobs.ai.kind.<ROUTE>; rute cloud memakai jobs.ai.cloud.<kind>).
+# Backend proxy OpenAI-compatible (bukan llama.cpp), mis. 9router: LLM_HEALTH_PATH=/api/health,
+#   LLM_503_IS_LOADING=false, LLM_BACKEND_SLOTS wajib diisi (proxy tidak punya GET /slots).
+# Subject & durable diturunkan dari ROUTE: <ROUTE_SUBJECT> / ai-queue-worker-<ROUTE>. Worker gagal start bila
 # ROUTE, subject, atau BACKEND_ID tidak cocok dengan ROUTES_JSON.
 services:
   worker:
@@ -16,7 +19,7 @@ services:
     environment:
       ALIVE_FILE: /tmp/worker.alive
       WORKER_ROUTE: ${ROUTE:?ROUTE wajib diisi}
-      NATS_SUBJECT: jobs.ai.kind.${ROUTE}
+      NATS_SUBJECT: ${ROUTE_SUBJECT:-jobs.ai.kind.${ROUTE}}
       NATS_DURABLE: ai-queue-worker-${ROUTE}
       WORKER_ID: ${ROUTE_WORKER_ID:-ai-${ROUTE}-worker}
       # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).

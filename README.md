@@ -216,6 +216,8 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `BACKEND_ID` | — | wajib bila slot pool aktif |
 | `NATS_SLOTS_BUCKET` | `AI_LLM_SLOTS` | KV bucket slot |
 | `LLM_BACKEND_SLOTS` | kosong | kapasitas backend; kosong = `GET /slots`, lalu 1 |
+| `LLM_HEALTH_PATH` | `/health` | path health backend (gate dibuka hanya oleh 200) |
+| `LLM_503_IS_LOADING` | `true` | 503 = backend memuat model (ditunda, tidak dihitung); `false` untuk proxy cloud |
 | `SLOT_LEASE_SECONDS` | max(30, 3 × `NATS_ACK_WAIT`/4) | harus ≥ 2 × interval heartbeat |
 | `SLOT_POLL_INTERVAL` | `1` | jeda (+ jitter 0–50%) saat semua slot penuh |
 | `SLOT_FETCH_TIMEOUT` | `0.1` | timeout `fetch(batch=1)` saat memegang slot |
@@ -274,6 +276,18 @@ stack lain, jadi tambahkan rute itu ke `ROUTES_JSON` **semua** gateway dan ke st
 
 Kirim job: `POST /v1/jobs` dengan `{"kind": "embedding", "task": "embedding", "input": ["teks 1", "teks 2"]}`.
 `task` wajib dikirim klien (gateway tidak mengisinya dari rute); job chat ke rute embedding gagal di backend.
+
+**Backend proxy OpenAI-compatible (bukan llama.cpp).** Worker memakai `GET /health` untuk membuka gate dan
+menganggap HTTP 503 sebagai "model sedang dimuat" (job ditunda tanpa menghitung percobaan). Untuk proxy seperti
+9router atau gateway cloud lain, atur di stack worker rute itu:
+
+| Variabel | Default | Proxy cloud |
+|---|---|---|
+| `LLM_HEALTH_PATH` | `/health` | path health proxy, mis. `/api/health` |
+| `LLM_503_IS_LOADING` | `true` | `false`: 503 = upstream gagal → error transient biasa (dihitung, backoff), gate tetap terbuka |
+| `LLM_BACKEND_SLOTS` | kosong | **wajib diisi** (proxy tidak punya `GET /slots`) |
+
+`ROUTE_SUBJECT` di `portainer-route.yml` mengganti subject default `jobs.ai.kind.<ROUTE>`.
 
 **Rollback ke v2.0.0** (urutan terbalik, produsen dulu): kembalikan klien ke tanpa `kind`, kosongkan `ROUTES_JSON`
 gateway, hentikan worker rute, lalu pindahkan job yang masih tertahan di `jobs.ai.kind.*` dengan
