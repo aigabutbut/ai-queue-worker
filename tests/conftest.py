@@ -111,6 +111,13 @@ class FakeKV:
         self.data[key] = _Entry(value, rev)
         return rev
 
+    async def delete(self, key: str, last: int | None = None) -> bool:
+        cur = self.data.get(key)
+        if cur is None or (last is not None and cur.revision != last):
+            raise KeyWrongLastSequenceError(description="wrong last sequence")
+        del self.data[key]  # disederhanakan: tombstone = key tidak ada
+        return True
+
 
 @dataclass
 class FakeJS:

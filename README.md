@@ -119,12 +119,42 @@ bisa menghabiskan `max_tokens` kecil untuk berpikir; di bawah ~1024 job berakhir
   dan kapasitas VRAM (mis. GPU 8 GB + model 9B → `1`).
 - Heartbeat `in_progress()` berjalan sejak pesan diterima (termasuk saat menunggu semaphore) setiap
   `NATS_ACK_WAIT/4` detik.
-- Satu instance per durable untuk saat ini. Klaim KV memakai CAS + lease, dan setiap tulis status
-  setelah klaim berpagar revisi KV: worker yang kehilangan kepemilikan (beku, terputus, lease habis)
-  tidak bisa menimpa status atau mengirim hasil kedua (metric `ai_worker_fenced_total`). Lease
-  (`JOB_LEASE_SECONDS`, default max(30, 3 × `NATS_ACK_WAIT`/4) detik) diperpanjang heartbeat, jadi
-  worker yang mati kehilangan job-nya dalam ±45 detik. Beberapa instance pada durable yang sama baru
-  **didukung mulai v2** (registry instance + consumer multi-instance belum ada di v1).
+- Klaim KV memakai CAS + lease, dan setiap tulis status setelah klaim berpagar revisi KV: worker yang
+  kehilangan kepemilikan (beku, terputus, lease habis) tidak bisa menimpa status atau mengirim hasil
+  kedua (metric `ai_worker_fenced_total`). Lease (`JOB_LEASE_SECONDS`, default max(30, 3 × `NATS_ACK_WAIT`/4)
+  detik) diperpanjang heartbeat, jadi worker yang mati kehilangan job-nya dalam ±45 detik. Beberapa
+  instance boleh berbagi satu durable mulai v2, lihat [Menjalankan beberapa instance](#menjalankan-beberapa-instance).
+
+## Menjalankan beberapa instance
+
+Mulai v2 beberapa instance boleh memakai `NATS_DURABLE` + `NATS_SUBJECT` yang sama:
+
+- **`WORKER_ID` wajib unik per instance.** Setiap instance mendaftar di KV `AI_WORKERS` (key =
+  `WORKER_ID`, diperbarui tiap `REGISTRY_INTERVAL` = 15 s, kedaluwarsa setelah 3× interval). Instance
+  kedua dengan ID yang sama dan masih hidup **gagal start** (exit 1, "WORKER_ID … dipakai instance lain").
+  Restart setelah crash dengan ID yang sama tetap jalan: ia menunggu satu interval, lalu mengambil alih
+  catatan yang tidak lagi diperbarui. Registry hanya untuk keunikan ID dan observabilitas; takeover job
+  tetap lewat lease + pagar.
+- **`NATS_MAX_ACK_PENDING` = Σ `WORKER_CONCURRENCY`** semua instance. Consumer dipakai bersama dan nilai
+  ini hanya **naik** (ratchet): instance dengan concurrency kecil tidak mengecilkannya. Untuk
+  menurunkannya, hapus consumer secara manual (`nats consumer rm AI_JOBS <durable>`) lalu start ulang
+  worker. Perbedaan `filter_subject`/`ack_wait`/`max_deliver` antar-instance dicatat sebagai warning;
+  instance yang terakhir start yang menang, jadi samakan setting-nya.
+- **Gatus per instance:** `GATUS_EXTERNAL_KEY=vm-docker_ai-queue-worker-{worker_id}` membuat satu
+  external endpoint per instance. Placeholder `{worker_id}` hanya diterima bila `WORKER_ID` diset
+  eksplisit (hostname container bisa berubah).
+- Metric `ai_worker_info{worker_id,version,subject,durable}` = 1 membedakan instance di Prometheus.
+
+### Asumsi & batasan
+
+- Lease job dan registry memakai **jam dinding host**. Asumsinya NTP aktif di semua host, dan lease
+  (≥ 30 s) jauh lebih besar dari selisih jam (≥ 10×).
+- Kebenaran status job dijaga pagar CAS: paling banyak satu hasil per `job_id` yang tercatat dan dikirim.
+  Inference bisa saja berjalan dua kali saat takeover (worker lama beku lalu bangun), tetapi hasil kedua
+  dibuang.
+- `LLM_MAX_CONCURRENCY` masih semaphore **per instance**. Dua instance ke backend llama.cpp yang sama
+  bisa menjalankan 2 × `LLM_MAX_CONCURRENCY` request; sesuaikan dengan `--parallel` backend.
+  Kapasitas bersama lintas instance (slot pool) menyusul, dan sifatnya *best-effort*.
 
 ## Graceful shutdown
 
@@ -274,7 +304,8 @@ HTTP Request dengan alamat host Docker. Buat credential **Header Auth** di n8n
 ## Alert lewat Gatus
 
 Alternatif Telegram langsung: set `GATUS_URL` + `GATUS_TOKEN`, worker push status ke *external endpoint*
-Gatus (`GATUS_EXTERNAL_KEY`, default `vm-docker_ai-queue-worker-jobs`) setiap `GATUS_PUSH_INTERVAL` detik
+Gatus (`GATUS_EXTERNAL_KEY`, default `vm-docker_ai-queue-worker-jobs`; boleh memakai `{worker_id}` untuk satu
+endpoint per instance) setiap `GATUS_PUSH_INTERVAL` detik
 dan segera saat status berubah (≥ `ALERT_FAILURE_THRESHOLD` kegagalan beruntun, pulih, publish DLQ gagal,
 max-deliveries). Konfigurasi Gatus:
 

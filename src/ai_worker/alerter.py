@@ -125,7 +125,7 @@ class GatusReporter:
         self._s = settings
         self.enabled = settings.gatus_enabled
         base = (settings.gatus_url or "").rstrip("/")
-        self._url = f"{base}/api/v1/endpoints/{settings.gatus_external_key}/external"
+        self._url = f"{base}/api/v1/endpoints/{settings.gatus_key}/external"
         self._client = client or httpx.AsyncClient(timeout=10.0)
         self._pending: set[asyncio.Task[bool]] = set()
         self.consecutive_failures = 0
