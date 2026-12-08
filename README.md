@@ -54,6 +54,10 @@ Producer/agents ──► NATS JetStream (AI_JOBS, durable pull consumer)
 - `params` yang diizinkan: `temperature, top_p, top_k, max_tokens, stop, seed, presence_penalty,
   frequency_penalty`; field lain ditolak. `max_tokens` ≤ `LLM_MAX_TOKENS_CAP`.
 - Ukuran payload ≤ `MAX_PAYLOAD_BYTES`.
+- **Schema 2 (V3)** menambah `kind` (nama rute, lihat [Rute & jenis job](#rute--jenis-job)), `task`
+  (`chat` | `embedding`, kosong = chat), dan `input` (daftar teks, maks. 256, hanya untuk `embedding`). Field ini
+  hanya sah dengan `"schema_version": 2`; job v1 yang memuatnya ditolak. Task `embedding` saat ini masuk DLQ
+  `unsupported_task` (dukungan menyusul).
 
 **Hasil** (`jobs.ai.completed` dan `OUTPUT_DIR/<job_id>.json`): `job_id, status, output, model,
 finish_reason, usage, attempt, llm_attempts, duration_ms, worker_id, completed_at, metadata`.
@@ -204,6 +208,41 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `SLOT_FETCH_TIMEOUT` | `0.1` | timeout `fetch(batch=1)` saat memegang slot |
 | `SLOT_IDLE_BACKOFF` | `1` | tidur acak [x, 2x] detik saat antrean kosong |
 
+## Rute & jenis job
+
+V3 menjadikan **jenis job** (`kind`) konsep resmi. Tabel rute memetakan kind → subject NATS dan backend LLM
+(`backend_id`). Topologi tetap **1 proses worker = 1 rute**; rute yang memakai GPU yang sama diberi `backend_id`
+yang sama sehingga berbagi [slot pool](#concurrency-sadar-resource-slot-pool). Routing dilakukan produsen (gateway).
+
+Tabel rute (`ROUTES_JSON` berisi JSON, atau `ROUTES_FILE` berisi path), contoh
+[examples/routes.example.json](examples/routes.example.json):
+
+```json
+{"general": {"subject": "jobs.ai.process",       "backend_id": "vm100-gptoss", "task": "chat"},
+ "coding":  {"subject": "jobs.ai.kind.coding",   "backend_id": "pc-qwen",      "task": "chat"}}
+```
+
+- `kind`: `^[a-z][a-z0-9-]{1,31}$`; nama `completed`, `dlq`, `kind`, `events` dicadangkan.
+- `subject`: `jobs.ai.kind.<kind>`, kecuali alias lama `jobs.ai.process` (hanya rute `general`) dan
+  `jobs.ai.heavy` (hanya rute `heavy`). Subject harus tercakup `NATS_STREAM_SUBJECTS` (default `jobs.ai.>`), jadi
+  stream tidak perlu diubah. Subject hasil/DLQ dan antar-rute yang sama ditolak.
+- Tabel tidak valid → proses gagal start (konfigurasi tidak valid, exit 2).
+
+**Gateway.** `POST /v1/jobs` dengan `kind` dipublish ke subject rute itu; tanpa `kind` ke rute `DEFAULT_KIND`
+(default `general`), jadi klien lama tidak berubah. Kind tidak dikenal → 400. Body yang memakai `kind`/`task`/`input`
+tanpa `schema_version` dikirim sebagai schema 2; tanpa field itu payload tetap v1 murni (juga bila `"kind": null`).
+Gateway **tanpa** tabel rute berperilaku seperti v2.0.0 (publish ke `NATS_SUBJECT`) dan menolak body ber-`kind`
+dengan 400. `GET /v1/routes` (perlu key) menampilkan daftar rute.
+
+**Worker.** Subject dan durable tetap dari `NATS_SUBJECT` / `NATS_DURABLE`. `WORKER_ROUTE` (opsional) menyatakan
+rute yang dilayani; bila tabel rute juga diisi, worker **gagal start** kalau subject (atau `BACKEND_ID`) tidak sama
+dengan rute itu. Tanpa `WORKER_ROUTE`, rute diturunkan dari tabel (rute yang subject-nya = `NATS_SUBJECT`). Job
+ber-`kind` untuk rute lain → DLQ `wrong_route`; job tanpa `kind` diterima di subject mana pun (klien v1 lewat alias);
+worker tanpa informasi rute menerima `kind` apa pun.
+
+**Urutan rollout:** semua worker harus menjalankan versi yang menerima schema 2 **sebelum** produsen mana pun
+mengirim schema 2. Worker v2.0.0 mengirim job schema 2 ke DLQ `invalid_job`.
+
 ## Graceful shutdown
 
 `SIGTERM`/`SIGINT` → berhenti fetch → tunggu job berjalan hingga `SHUTDOWN_TIMEOUT` → job tersisa
@@ -345,12 +384,14 @@ terjangkau).
 ## HTTP gateway (n8n)
 
 Klien tanpa library NATS (mis. **n8n**) memakai gateway `python -m ai_worker.gateway` (service `gateway`,
-port 8088). Gateway mem-publish ke `jobs.ai.process` dan membaca status/hasil dari KV `AI_JOB_STATE`.
+port 8088). Gateway mem-publish ke `jobs.ai.process` (atau ke subject rute bila [tabel rute](#rute--jenis-job)
+diisi) dan membaca status/hasil dari KV `AI_JOB_STATE`.
 
 | Endpoint | Fungsi |
 |---|---|
 | `POST /v1/jobs[?wait=<detik>]` | Kirim job (schema sama dengan pesan NATS; `job_id` opsional, dibuat otomatis). `wait>0` → tunggu hasil: 200 bila selesai, 202 bila belum |
 | `GET /v1/jobs/{job_id}[?wait=<detik>]` | Status + hasil (`queued` / `processing` / `retry_wait` / `completed` / `failed`), 404 bila tidak dikenal |
+| `GET /v1/routes` | Daftar rute (`kind`, subject, `backend_id`, task) dan `default_kind`; `routing: false` bila tabel rute kosong |
 | `GET /healthz` | Koneksi NATS (tanpa auth) |
 
 - Auth: `Authorization: Bearer <GATEWAY_API_KEY>` atau `X-API-Key: <GATEWAY_API_KEY>`. Wajib diset bila
@@ -411,7 +452,8 @@ external-endpoints:
 ```
 src/ai_worker/
   config.py      Settings (pydantic-settings) + validasi lintas-field
-  models.py      JobRequest / JobResult / JobState / DeadLetter
+  models.py      JobRequest (schema 1/2) / JobResult / JobState / DeadLetter
+  routes.py      tabel rute V3 (kind → subject + backend_id)
   processor.py   siklus hidup satu pesan (ack/nak/term)
   worker.py      koneksi NATS, stream/consumer/KV, fetch loop, shutdown
   llm_client.py  klien llama.cpp + retry

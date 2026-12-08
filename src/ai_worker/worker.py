@@ -88,6 +88,7 @@ class Worker:
 
     # ------------------------------------------------------------- lifecycle
     async def run(self) -> None:
+        self.check_route()
         self._install_signal_handlers()
         metrics.set_info(self.s)
         metrics.start_metrics_server(self.s.metrics_port)
@@ -432,6 +433,21 @@ class Worker:
             return (await self._sub.consumer_info()).num_pending > 0
         except Exception:
             return False
+
+    def check_route(self) -> None:
+        """WORKER_ROUTE + tabel rute: subject (dan backend) worker harus sama dengan rute itu. Salah = gagal start."""
+        route_name, table = self.s.worker_route, self.s.route_table
+        if not route_name or table is None:
+            return
+        route = table.get(route_name)
+        if route is None:
+            raise StartupError(f"WORKER_ROUTE {route_name!r} tidak ada di tabel rute")
+        if route.subject != self.s.nats_subject:
+            raise StartupError(f"WORKER_ROUTE {route_name!r} memakai subject {route.subject!r}, tetapi "
+                               f"NATS_SUBJECT={self.s.nats_subject!r}")
+        if self.s.backend_id and route.backend_id != self.s.backend_id:
+            raise StartupError(f"WORKER_ROUTE {route_name!r} memakai backend {route.backend_id!r}, tetapi "
+                               f"BACKEND_ID={self.s.backend_id!r}")
 
     async def _fetch_failed(self, exc: Exception, what: str) -> None:
         self._fetch_errors += 1

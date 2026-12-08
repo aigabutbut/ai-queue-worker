@@ -2,7 +2,13 @@
 
     POST /v1/jobs[?wait=<detik>]      kirim job (schema sama dengan pesan NATS; job_id opsional)
     GET  /v1/jobs/{job_id}[?wait=..]  status / hasil job
+    GET  /v1/routes                   daftar jenis job (kind) yang bisa dirutekan
     GET  /healthz                     koneksi NATS + KV
+
+Routing (V3): dengan tabel rute (ROUTES_JSON / ROUTES_FILE), job dengan `kind` dipublish ke subject rute itu dan
+job tanpa `kind` ke rute DEFAULT_KIND. Tanpa tabel rute gateway berperilaku v1 (publish ke NATS_SUBJECT) dan body
+yang memakai `kind` ditolak 400. Body yang memakai field v2 (`kind`, `task`, `input`) tanpa `schema_version`
+otomatis dikirim sebagai schema 2; body tanpa field v2 tetap v1 murni.
 
 Status dibaca dari JetStream KV `AI_JOB_STATE` (sumber kebenaran yang sama dengan worker).
 `wait` > 0 menunggu sampai job `completed`/`failed` atau waktu habis (200 jika selesai, 202 jika belum).
@@ -30,7 +36,7 @@ from pydantic import ValidationError
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
-from .models import JobState, JobStatus, parse_job
+from .models import V2_FIELDS, JobRequest, JobState, JobStatus, parse_job
 from .sinks import JetStreamPublisher
 from .state import JobStateStore
 
@@ -74,6 +80,7 @@ class Gateway:
         app.router.add_get("/healthz", self.healthz)
         app.router.add_post("/v1/jobs", self.submit)
         app.router.add_get("/v1/jobs/{job_id}", self.get_job)
+        app.router.add_get("/v1/routes", self.routes)
         return app
 
     @web.middleware
@@ -102,6 +109,27 @@ class Gateway:
         ok = bool(self._health()) if self._health else True
         return web.json_response({"status": "ok" if ok else "nats_disconnected"}, status=200 if ok else 503)
 
+    async def routes(self, request: web.Request) -> web.Response:
+        table = self.s.route_table
+        if table is None:
+            return web.json_response({"routing": False, "default_kind": None, "routes": []})
+        return web.json_response({"routing": True, "default_kind": self.s.default_kind,
+                                  "routes": table.public_view()})
+
+    def _subject_for(self, job: JobRequest) -> str:
+        """Subject tujuan job. ValueError = kind tidak bisa dirutekan (→ 400)."""
+        table = self.s.route_table
+        if table is None:
+            if job.kind is not None:
+                raise ValueError("routing tidak dikonfigurasi di gateway ini (ROUTES_JSON/ROUTES_FILE kosong); "
+                                 "kirim tanpa 'kind'")
+            return self.s.nats_subject
+        kind = job.kind or self.s.default_kind
+        route = table.get(kind)
+        if route is None:
+            raise ValueError(f"kind {kind!r} tidak dikenal; lihat GET /v1/routes")
+        return route.subject
+
     async def submit(self, request: web.Request) -> web.Response:
         wait = self._wait_param(request)
         raw = await request.read()
@@ -109,12 +137,19 @@ class Gateway:
             data = json.loads(raw)
         except ValueError:
             return web.json_response({"error": "body bukan JSON yang valid"}, status=400)
-        if isinstance(data, dict) and not data.get("job_id"):
-            data["job_id"] = uuid.uuid4().hex
+        if isinstance(data, dict):
+            if not data.get("job_id"):
+                data["job_id"] = uuid.uuid4().hex
+            if "schema_version" not in data and any(data.get(f) is not None for f in V2_FIELDS):
+                data["schema_version"] = 2
         payload = json.dumps(data).encode()
         try:
             job = parse_job(payload, max_bytes=self.s.max_payload_bytes, max_tokens_cap=self.s.llm_max_tokens_cap)
         except InvalidJobError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        try:
+            subject = self._subject_for(job)
+        except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
         try:
@@ -127,10 +162,11 @@ class Gateway:
                     state, _ = await self.store.get(job.job_id)
             if state is None or state.status == JobStatus.QUEUED:
                 # Publish ulang aman: dedup JetStream (Nats-Msg-Id) + idempotency KV di worker.
-                await self.js.publish(self.s.nats_subject, job.model_dump_json(exclude_none=True).encode(),
+                await self.js.publish(subject, job.model_dump_json(exclude_none=True).encode(),
                                       timeout=self.s.nats_publish_timeout,
                                       headers={"Nats-Msg-Id": f"job-{job.job_id}"})
-                log.info("job diterima", extra={"job_id": job.job_id, "agent": job.metadata.get("agent")})
+                log.info("job diterima", extra={"job_id": job.job_id, "agent": job.metadata.get("agent"),
+                                                "kind": job.kind, "subject": subject})
         except NATS_ERRORS as exc:
             log.warning("NATS tidak tersedia saat menerima job", extra={"job_id": job.job_id, "error": repr(exc)})
             return self._unavailable(job.job_id, "job belum tentu diterima")
@@ -216,7 +252,10 @@ async def serve(settings: Settings) -> None:
     await site.start()
     if not settings.gateway_api_key:
         log.warning("GATEWAY_API_KEY kosong: gateway tanpa autentikasi")
-    log.info("gateway siap", extra={"port": settings.gateway_port, "subject": settings.nats_subject})
+    table = settings.route_table
+    log.info("gateway siap", extra={"port": settings.gateway_port, "subject": settings.nats_subject,
+                                    "routes": sorted(table.routes) if table else None,
+                                    "default_kind": settings.default_kind if table else None})
     await stop.wait()
     log.info("gateway berhenti")
     gw.stopping.set()  # long-poll yang berjalan langsung dijawab 202 + status terakhir

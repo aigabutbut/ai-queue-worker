@@ -8,8 +8,10 @@ from enum import StrEnum
 from functools import cached_property
 from typing import Annotated
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from .routes import KIND_PATTERN, RouteError, RouteTable
 
 
 class OutputMode(StrEnum):
@@ -65,6 +67,12 @@ class Settings(BaseSettings):
     nats_publish_timeout: float = Field(default=5.0, gt=0)
     nats_nak_delay_base: float = Field(default=5.0, ge=0)
     nats_nak_delay_max: float = Field(default=120.0, ge=0)
+
+    # --- rute V3 (jenis job → subject + backend) ----------------------------
+    routes_json: str | None = None  # tabel rute sebagai string JSON, atau:
+    routes_file: str | None = None  # path file JSON tabel rute
+    default_kind: str = Field(default="general", pattern=KIND_PATTERN)  # gateway: job tanpa `kind`
+    worker_route: str | None = Field(default=None, pattern=KIND_PATTERN)  # worker: rute yang dilayani
 
     # --- kapasitas & batas -------------------------------------------------
     max_processing_attempts: int = Field(default=3, ge=1)
@@ -122,6 +130,8 @@ class Settings(BaseSettings):
     job_lease_seconds: float | None = Field(default=None, gt=0)
     alive_file: str = "/tmp/worker.alive"
 
+    _route_table: RouteTable | None = PrivateAttr(default=None)
+
     @field_validator("nats_stream_subjects", mode="before")
     @classmethod
     def _split_subjects(cls, v: object) -> object:
@@ -174,12 +184,33 @@ class Settings(BaseSettings):
             raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
         if bool(self.gatus_url) != bool(self.gatus_token):
             raise ValueError("GATUS_URL dan GATUS_TOKEN harus diisi bersamaan")
+        try:
+            self._route_table = RouteTable.load(
+                routes_json=self.routes_json, routes_file=self.routes_file,
+                stream_subjects=self.nats_stream_subjects,
+                protected_subjects=(self.nats_completed_subject, self.nats_dlq_subject))
+        except RouteError as exc:
+            raise ValueError(str(exc)) from None
+        if self._route_table is not None and self.default_kind not in self._route_table:
+            raise ValueError(f"DEFAULT_KIND {self.default_kind!r} tidak ada di tabel rute")
         if "{worker_id}" in self.gatus_external_key and "worker_id" not in self.model_fields_set:
             raise ValueError("GATUS_EXTERNAL_KEY memakai {worker_id}: set WORKER_ID eksplisit (bukan hostname "
                              "otomatis) agar key Gatus per instance stabil")
         return self
 
     # --- nilai turunan -----------------------------------------------------
+    @property
+    def route_table(self) -> RouteTable | None:
+        """Tabel rute (None = routing tidak dikonfigurasi, gateway berperilaku v1)."""
+        return self._route_table
+
+    @property
+    def served_kind(self) -> str | None:
+        """Rute yang dilayani worker ini: WORKER_ROUTE, atau rute di tabel yang subject-nya = NATS_SUBJECT."""
+        if self.worker_route:
+            return self.worker_route
+        return self._route_table.kind_for_subject(self.nats_subject) if self._route_table else None
+
     @property
     def heartbeat_interval(self) -> float:
         """`in_progress()` dikirim 4x per ack_wait sehingga selalu ada margin."""
