@@ -1,0 +1,38 @@
+# Stack Portainer untuk SATU rute V3 di backend sendiri (mis. rute `embedding` di server llama.cpp --embedding).
+# Hanya worker: job masuk lewat gateway stack lain (yang `ROUTES_JSON`-nya memuat rute ini).
+# Dipakai sebagai stack web editor (Stacks → Add stack → Web editor); variabel di "Environment variables"
+# (Portainer menyimpannya sebagai stack.env).
+#
+# Wajib di stack.env:
+#   IMAGE_TAG, NATS_URL, ROUTE=<kind>, LLM_BASE_URL, ROUTES_JSON=<tabel rute yang sama dengan gateway>
+#   SLOT_POOL_ENABLED=true  BACKEND_ID=<id backend, sama dengan rute di ROUTES_JSON>  LLM_BACKEND_SLOTS=<slot>
+# Opsional: LLM_API_KEY, LLM_MODEL, ROUTE_WORKER_ID, ROUTE_REPLICAS (default 1), ROUTE_METRICS_PORT (default 9112),
+#   NATS_WORKER_PASSWORD (bila NATS memakai NATS_AUTH_MODE=auth; sama dengan stack utama).
+# Subject & durable diturunkan dari ROUTE: jobs.ai.kind.<ROUTE> / ai-queue-worker-<ROUTE>. Worker gagal start bila
+# ROUTE, subject, atau BACKEND_ID tidak cocok dengan ROUTES_JSON.
+services:
+  worker:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
+    environment:
+      ALIVE_FILE: /tmp/worker.alive
+      WORKER_ROUTE: ${ROUTE:?ROUTE wajib diisi}
+      NATS_SUBJECT: jobs.ai.kind.${ROUTE}
+      NATS_DURABLE: ai-queue-worker-${ROUTE}
+      WORKER_ID: ${ROUTE_WORKER_ID:-ai-${ROUTE}-worker}
+      # Login NATS (mode auth di docker-compose.nats.yml). Password kosong = tanpa login (mode open).
+      NATS_USER: ${NATS_WORKER_USER:-${NATS_USER:-aiq-worker}}
+      NATS_PASSWORD: ${NATS_WORKER_PASSWORD:-${NATS_PASSWORD:-}}
+    env_file:
+      - path: stack.env
+        required: false
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 75s
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["${ROUTE_METRICS_PORT:-9112}:9108"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      replicas: ${ROUTE_REPLICAS:-1}
+      resources: {limits: {memory: 256M}}
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}

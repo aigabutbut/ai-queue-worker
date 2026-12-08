@@ -262,6 +262,19 @@ stack web editor untuk backend kedua (`worker-heavy` di `jobs.ai.heavy` + `gatew
 (gateway-heavy tetap mengirim job tanpa `kind` ke jalur berat), lalu `EXTRA_ROUTE=<kind>` dan
 `EXTRA_ROUTE_REPLICAS=1`. `worker-route` memakai `BACKEND_ID` stack itu, sehingga berbagi slot dengan `worker-heavy`.
 
+**Rute di backend sendiri (mis. embedding).** [deploy/portainer-route.yml](deploy/portainer-route.yml) adalah stack
+web editor berisi satu worker saja untuk `ROUTE=<kind>` (subject `jobs.ai.kind.<kind>`, durable
+`ai-queue-worker-<kind>`) dengan `LLM_BASE_URL`/`BACKEND_ID`/`LLM_BACKEND_SLOTS` sendiri. Job masuk lewat gateway
+stack lain, jadi tambahkan rute itu ke `ROUTES_JSON` **semua** gateway dan ke stack ini. Contoh rute embedding
+(llama.cpp `--embedding --pooling last`, 2 slot paralel):
+
+```json
+"embedding": {"subject": "jobs.ai.kind.embedding", "backend_id": "vm100-embed", "task": "embedding"}
+```
+
+Kirim job: `POST /v1/jobs` dengan `{"kind": "embedding", "task": "embedding", "input": ["teks 1", "teks 2"]}`.
+`task` wajib dikirim klien (gateway tidak mengisinya dari rute); job chat ke rute embedding gagal di backend.
+
 **Rollback ke v2.0.0** (urutan terbalik, produsen dulu): kembalikan klien ke tanpa `kind`, kosongkan `ROUTES_JSON`
 gateway, hentikan worker rute, lalu pindahkan job yang masih tertahan di `jobs.ai.kind.*` dengan
 [scripts/drain_v2_to_v1.py](scripts/drain_v2_to_v1.py) (dry-run default, `--apply` untuk memindahkan). Skrip
