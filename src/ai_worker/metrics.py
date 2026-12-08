@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
+
+from . import __version__
+
+if TYPE_CHECKING:
+    from .config import Settings
+
+VERSION = __version__
 
 JOBS_PROCESSED = Counter(
     "ai_worker_jobs_processed_total",
@@ -28,6 +37,14 @@ FENCED = Counter(
 ACTIVE_JOBS = Gauge("ai_worker_active_jobs", "Job yang sedang ditangani worker")
 LLM_ACTIVE = Gauge("ai_worker_llm_active_requests", "Request inference yang sedang berjalan")
 LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukses")
+
+
+INFO = Gauge("ai_worker_info", "Identitas instance worker (nilai selalu 1)",
+             ["worker_id", "version", "subject", "durable"])
+
+
+def set_info(settings: Settings) -> None:
+    INFO.labels(settings.worker_id, VERSION, settings.nats_subject, settings.nats_durable).set(1)
 
 
 def start_metrics_server(port: int) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import signal
@@ -23,6 +24,7 @@ from .errors import StartupError
 from .gate import LLMGate
 from .llm_client import LlamaClient
 from .processor import JobProcessor
+from .registry import InstanceRegistry
 from .sinks import build_sink
 from .state import JobStateStore
 
@@ -44,6 +46,27 @@ def covered(subject: str, patterns: list[str] | None) -> bool:
     return any(subject_matches(p, subject) for p in patterns or [])
 
 
+def merge_consumer_config(desired: ConsumerConfig,
+                          existing: ConsumerConfig | None) -> tuple[ConsumerConfig, list[str]]:
+    """Gabungkan config consumer milik instance ini dengan yang sudah ada di server.
+
+    * `max_ack_pending` hanya naik (ratchet): beberapa instance berbagi satu durable, jadi instance
+      dengan concurrency kecil tidak boleh mengecilkan kapasitas milik semua. Untuk menurunkan: hapus
+      consumer secara manual.
+    * Perbedaan `filter_subject` / `ack_wait` / `max_deliver` dilaporkan sebagai peringatan, lalu nilai
+      instance ini tetap dipakai (perilaku v1: instance terakhir yang start menang).
+    """
+    if existing is None:
+        return desired, []
+    warnings = []
+    for name in ("filter_subject", "ack_wait", "max_deliver"):
+        mine, theirs = getattr(desired, name), getattr(existing, name)
+        if theirs is not None and mine != theirs:
+            warnings.append(f"{name}: server={theirs!r} instance={mine!r}")
+    ack_pending = max(desired.max_ack_pending or 0, existing.max_ack_pending or 0) or None
+    return dataclasses.replace(desired, max_ack_pending=ack_pending), warnings
+
+
 class Worker:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
@@ -57,16 +80,20 @@ class Worker:
         self.alerter = build_alerter(settings)
         self.gate = LLMGate()
         self.processor: JobProcessor | None = None
+        self.registry: InstanceRegistry | None = None
 
     # ------------------------------------------------------------- lifecycle
     async def run(self) -> None:
         self._install_signal_handlers()
+        metrics.set_info(self.s)
         metrics.start_metrics_server(self.s.metrics_port)
         try:
             await self._connect()
             assert self.js is not None
             await self._validate_stream(self.js)
             kv = await self._ensure_kv(self.js)
+            self.registry = InstanceRegistry(await self._ensure_registry_kv(self.js), self.s)
+            await self.registry.register()
             self._sub = await self._subscribe(self.js)
             self.processor = JobProcessor(
                 self.s,
@@ -78,6 +105,8 @@ class Worker:
                 gate=self.gate,
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
+            self._aux_tasks.append(asyncio.create_task(
+                self.registry.run(self.stop_event, lambda: len(self._inflight)), name="registry"))
             for reporter in self.alerter.alerters:
                 if isinstance(reporter, GatusReporter):
                     self._aux_tasks.append(asyncio.create_task(reporter.run(self.stop_event), name="gatus-push"))
@@ -201,6 +230,19 @@ class Worker:
                 description="ai-queue-worker job state (idempotency)",
             )
 
+    async def _ensure_registry_kv(self, js: JetStreamContext):
+        try:
+            return await js.key_value(self.s.nats_registry_bucket)
+        except BucketNotFoundError:
+            log.info("membuat KV bucket registry instance", extra={"bucket": self.s.nats_registry_bucket})
+            return await js.create_key_value(
+                bucket=self.s.nats_registry_bucket,
+                history=1,
+                ttl=24 * 3600,
+                storage=StorageType.FILE,
+                description="ai-queue-worker instance registry",
+            )
+
     def _consumer_config(self) -> ConsumerConfig:
         return ConsumerConfig(
             durable_name=self.s.nats_durable,
@@ -214,8 +256,16 @@ class Worker:
 
     async def _subscribe(self, js: JetStreamContext) -> JetStreamContext.PullSubscription:
         try:
-            # Create-or-update consumer durable milik worker ini.
-            await js.add_consumer(self.s.nats_stream, config=self._consumer_config())
+            existing = (await js.consumer_info(self.s.nats_stream, self.s.nats_durable)).config
+        except NotFoundError:
+            existing = None
+        config, warnings = merge_consumer_config(self._consumer_config(), existing)
+        for w in warnings:
+            log.warning("config consumer berbeda dengan instance lain, nilai instance ini dipakai",
+                        extra={"durable": self.s.nats_durable, "diff": w})
+        try:
+            # Create-or-update consumer durable (dipakai bersama oleh semua instance).
+            await js.add_consumer(self.s.nats_stream, config=config)
         except Exception as exc:
             raise StartupError(f"gagal membuat/memperbarui consumer {self.s.nats_durable}: {exc!r}") from exc
         return await js.pull_subscribe_bind(self.s.nats_durable, stream=self.s.nats_stream)
@@ -319,6 +369,8 @@ class Worker:
         await asyncio.gather(*self._aux_tasks, return_exceptions=True)
         await self.alerter.aclose()
         await self.llm.aclose()
+        if self.registry is not None and self.nc is not None and self.nc.is_connected:
+            await self.registry.deregister()
         if self.nc is not None and not self.nc.is_closed:
             # nats-py: drain() menggantung sampai timeout bila pull subscription pernah fetch-timeout.
             # Semua job sudah selesai/di-nak di titik ini, jadi aman unsubscribe lebih dulu.

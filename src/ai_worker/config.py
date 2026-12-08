@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     nats_dlq_subject: str = "jobs.ai.dlq"
     nats_kv_bucket: str = "AI_JOB_STATE"
     nats_kv_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=300)
+    # Registry instance (keunikan WORKER_ID + observabilitas). Lease = 3 × interval.
+    nats_registry_bucket: str = "AI_WORKERS"
+    registry_interval: float = Field(default=15.0, ge=0.5, le=300)
     nats_ensure_stream: bool = False
     nats_create_stream_if_missing: bool = False
     nats_ack_wait: float = Field(default=60.0, ge=5)
@@ -157,6 +160,9 @@ class Settings(BaseSettings):
             raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
         if bool(self.gatus_url) != bool(self.gatus_token):
             raise ValueError("GATUS_URL dan GATUS_TOKEN harus diisi bersamaan")
+        if "{worker_id}" in self.gatus_external_key and "worker_id" not in self.model_fields_set:
+            raise ValueError("GATUS_EXTERNAL_KEY memakai {worker_id}: set WORKER_ID eksplisit (bukan hostname "
+                             "otomatis) agar key Gatus per instance stabil")
         return self
 
     # --- nilai turunan -----------------------------------------------------
@@ -177,6 +183,15 @@ class Settings(BaseSettings):
         dalam hitungan puluhan detik (bukan `llm_queue_timeout + job_timeout` seperti v1).
         """
         return self.job_lease_seconds or max(30.0, 3 * self.heartbeat_interval)
+
+    @property
+    def registry_lease_seconds(self) -> float:
+        return 3 * self.registry_interval
+
+    @property
+    def gatus_key(self) -> str:
+        """Key external endpoint Gatus; `{worker_id}` diganti WORKER_ID (satu endpoint per instance)."""
+        return self.gatus_external_key.replace("{worker_id}", self.worker_id)
 
     @property
     def telegram_enabled(self) -> bool:
