@@ -3,9 +3,16 @@
 KV `AI_LLM_SLOTS`:
 * `<backend_id>.cap`  → `{"capacity": n, "by": worker_id}`; disepakati semua instance.
 * `<backend_id>.<n>`  → `{holder, nonce, job_id, lease_until, acquired_at}`; `{}` / tidak ada = kosong.
+* `<backend_id>.want` → `{by, nonce, until}`: petunjuk "ada instance yang menunggu slot" (handoff fairness).
 
-Semua tulis memakai CAS (`create` / `update(last=rev)`), tidak pernah `put` / `delete`, sehingga instance yang
+Semua tulis slot memakai CAS (`create` / `update(last=rev)`), tidak pernah `put` / `delete`, sehingga instance yang
 sudah kehilangan slot tidak bisa membebaskan slot milik instance lain.
+
+Handoff fairness (`.want`): instance yang mendapati pool penuh menulis petunjuk menunggu (CAS; tidak menimpa
+petunjuk segar instance lain). Selama petunjuk segar milik instance LAIN ada, `acquire` tidak mencoba slot dan
+mengalah satu putaran. Tanpa ini instance yang baru selesai selalu mengambil lagi slotnya dalam <0,1 dtk,
+sementara instance lain yang polling tiap SLOT_POLL_INTERVAL kelaparan. Petunjuk kedaluwarsa sendiri
+(`want_ttl`) bila penunggunya mati, dan dikosongkan penunggunya begitu ia mendapat slot.
 
 Sifatnya **AP / best-effort**: saat partisi atau jam host meleset, concurrent backend bisa sementara melebihi
 kapasitas (paling banyak +1 per slot yang hilang, selama SLOT_LEASE_SECONDS). Kebenaran hasil job tetap dijaga
@@ -73,6 +80,15 @@ class SlotPool:
     def cap_key(self) -> str:
         return f"{self.backend_id}.cap"
 
+    @property
+    def want_key(self) -> str:
+        return f"{self.backend_id}.want"
+
+    @property
+    def want_ttl(self) -> float:
+        """Dua putaran polling terlama (interval × 1,5 jitter) + latensi: penunggu hidup selalu sempat memperbarui."""
+        return self._s.slot_poll_interval * 3 + 1
+
     # ------------------------------------------------------------- kapasitas
     async def init_capacity(self, discovered: int | None) -> int:
         """Sepakati kapasitas backend di key `.cap`. Config (LLM_BACKEND_SLOTS) menang atas discovery."""
@@ -130,20 +146,29 @@ class SlotPool:
         metrics.BACKEND_SLOTS.labels(self.backend_id).set(n)
 
     # ---------------------------------------------------------------- acquire
-    async def acquire(self, stop: asyncio.Event | None = None, timeout: float | None = None) -> Slot | None:
-        """Ambil satu slot kosong / kedaluwarsa; tunggu kalau semua penuh. None = `stop` di-set atau timeout."""
+    async def acquire(self, stop: asyncio.Event | None = None, timeout: float | None = None,
+                      has_work: Callable[[], Awaitable[bool]] | None = None) -> Slot | None:
+        """Ambil satu slot kosong / kedaluwarsa; tunggu kalau semua penuh. None = `stop` di-set atau timeout.
+
+        `has_work`: apakah antrean instance ini punya pesan menunggu. Hanya instance yang punya pekerjaan
+        menulis petunjuk `.want`, agar instance yang antreannya kosong tidak merebut giliran instance sibuk.
+        """
         started = time.monotonic()
         while True:
             await self.refresh_capacity()
-            order = list(range(self.capacity))
-            self._rng.shuffle(order)
-            for n in order:
-                slot = await self._try(f"{self.backend_id}.{n}")
-                if slot is not None:
-                    metrics.SLOT_WAIT.observe(time.monotonic() - started)
-                    self.held += 1
-                    metrics.SLOTS_HELD.set(self.held)
-                    return slot
+            if not await self.others_waiting():  # instance lain lebih dulu menunggu: mengalah satu putaran
+                order = list(range(self.capacity))
+                self._rng.shuffle(order)
+                for n in order:
+                    slot = await self._try(f"{self.backend_id}.{n}")
+                    if slot is not None:
+                        metrics.SLOT_WAIT.observe(time.monotonic() - started)
+                        self.held += 1
+                        metrics.SLOTS_HELD.set(self.held)
+                        await self._clear_want()
+                        return slot
+            if timeout != 0 and (has_work is None or await has_work()):
+                await self._announce_want()
             if stop is not None and stop.is_set():
                 return None
             if timeout is not None and time.monotonic() - started >= timeout:
@@ -175,6 +200,45 @@ class SlotPool:
             log.warning("slot kedaluwarsa diambil alih (pemegang lama mati / terputus?)",
                         extra={"slot": key, "old": entry.value[:200].decode(errors="replace")})
         return Slot(key, rev, acquired_at)
+
+    # ------------------------------------------------------ handoff fairness
+    async def _announce_want(self) -> bool:
+        """Tulis/perbarui petunjuk menunggu. False = instance lain sudah lebih dulu menunggu (antre di belakangnya)."""
+        value = json.dumps({"by": self._s.worker_id, "nonce": self.nonce,
+                            "until": self._clock() + self.want_ttl}).encode()
+        try:
+            try:
+                entry = await self._kv.get(self.want_key)
+            except KeyNotFoundError:
+                await self._kv.create(self.want_key, value)
+                return True
+            if self._fresh_other(entry.value):
+                return False
+            await self._kv.update(self.want_key, value, last=entry.revision)
+            return True
+        except Exception as exc:  # hanya petunjuk: gagal (termasuk kalah CAS) = coba lagi putaran berikut
+            log.debug("gagal menulis petunjuk menunggu slot", extra={"error": repr(exc)})
+            return False
+
+    def _fresh_other(self, raw: bytes | None) -> bool:
+        try:
+            want = json.loads(raw or b"{}")
+            return want.get("nonce") not in (None, self.nonce) and float(want.get("until", 0)) > self._clock()
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    async def _clear_want(self) -> None:
+        with contextlib.suppress(Exception):
+            entry = await self._kv.get(self.want_key)
+            if json.loads(entry.value or b"{}").get("nonce") == self.nonce:
+                await self._kv.update(self.want_key, EMPTY, last=entry.revision)
+
+    async def others_waiting(self) -> bool:
+        """True kalau instance lain baru-baru ini gagal mendapat slot backend ini dan masih menunggu."""
+        try:
+            return self._fresh_other((await self._kv.get(self.want_key)).value)
+        except Exception:
+            return False
 
     def _is_free(self, raw: bytes | None) -> bool:
         try:

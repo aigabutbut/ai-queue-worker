@@ -126,6 +126,20 @@ async def test_slot_pool_idle_instance_does_not_starve_busy_one(stack: Stack, bu
     await stop_all(busy, idle)
 
 
+async def test_slot_pool_busy_instances_share_backend_by_handoff(stack: Stack, bus: Bus) -> None:
+    """Dua instance sama-sibuk (polling 1 dtk seperti produksi): yang baru selesai tidak memonopoli slot."""
+    slow_poll = dict(SLOT_POLL_INTERVAL="1", WORKER_CONCURRENCY="1", LLM_MAX_CONCURRENCY="1")
+    a = start(stack, "hand-a", **slow_poll)
+    assert await a.wait_ready(), a.log
+    b = start(stack, "hand-b", **slow_poll)
+    assert await b.wait_ready(), b.log
+    for i in range(8):
+        await bus.publish(f"hand-{i}", f"SLOW:0.5:hand-{i}")
+    assert await wait_for(lambda: done_by(a) + done_by(b) >= 8, 90), a.log + b.log
+    assert done_by(a) >= 2 and done_by(b) >= 2, (done_by(a), done_by(b))
+    await stop_all(a, b)
+
+
 async def test_slot_pool_sigkill_holder_slot_recovers(stack: Stack, bus: Bus) -> None:
     lease = dict(NATS_ACK_WAIT="5", JOB_LEASE_SECONDS="3", SLOT_LEASE_SECONDS="3", WORKER_CONCURRENCY="1",
                  LLM_MAX_CONCURRENCY="1", JOB_TIMEOUT="60")

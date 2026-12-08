@@ -179,6 +179,62 @@ async def test_lost_slot_is_never_written_again():
     assert value(kv, b_slot.key)["holder"] == "w-2" and a.held == 0
 
 
+# ------------------------------------------------------- handoff fairness
+async def test_waiting_instance_wins_slot_after_release():
+    """Holder yang baru melepas slot tidak boleh langsung merebutnya lagi saat instance lain menunggu."""
+    kv, clock = FakeKV(), Clock()
+    a, b = pool(kv, clock=clock), pool(kv, worker_id="w-2", clock=clock)
+    await a.init_capacity(None)
+    held = await a.acquire()
+    rounds = []
+
+    async def b_sleep(_):
+        if not rounds:
+            assert value(kv, "gpu-a.want")["by"] == "w-2"  # b mencatat diri sebagai penunggu
+            await a.release(held)
+            rounds.append(await a.acquire(timeout=0))  # a mencoba lagi seketika: harus mengalah
+        clock.now += 1
+
+    b._sleep = b_sleep
+    slot = await b.acquire()
+    assert rounds == [None]
+    assert value(kv, slot.key)["holder"] == "w-2"
+    assert kv.data["gpu-a.want"].value == b"{}"  # petunjuk dikosongkan setelah penunggu dapat slot
+
+
+async def test_own_or_expired_want_does_not_block():
+    kv, clock = FakeKV(), Clock()
+    a, b = pool(kv, clock=clock), pool(kv, worker_id="w-2", clock=clock)
+    await a.init_capacity(None)
+    assert await a._announce_want()
+    assert await a.acquire(timeout=0) is not None  # petunjuk milik sendiri tidak menghalangi
+    await b._announce_want()
+    clock.now += b.want_ttl + 1  # penunggu mati: petunjuk kedaluwarsa
+    assert not await pool(kv, worker_id="w-3", clock=clock).others_waiting()
+
+
+async def test_want_not_overwritten_and_not_written_without_work():
+    kv, clock = FakeKV(), Clock()
+    a, b = pool(kv, clock=clock), pool(kv, worker_id="w-2", clock=clock)
+    await a.init_capacity(None)
+    await a.acquire()
+    idle = pool(kv, worker_id="w-idle", clock=clock)
+
+    async def no_work():
+        return False
+
+    async def stop_after_one(_):
+        raise asyncio.CancelledError
+
+    idle._sleep = stop_after_one
+    with pytest.raises(asyncio.CancelledError):
+        await idle.acquire(has_work=no_work)
+    assert "gpu-a.want" not in kv.data  # antrean kosong: tidak merebut giliran
+    assert await b._announce_want()
+    assert not await pool(kv, worker_id="w-3", clock=clock)._announce_want()  # antre di belakang w-2
+    assert value(kv, "gpu-a.want")["by"] == "w-2"
+
+
 # ------------------------------------------------------------------ heartbeat
 async def test_heartbeat_runs_extra_beats():
     calls = []
