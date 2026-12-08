@@ -603,11 +603,13 @@ src/ai_worker/
 |---|---|---|
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
-| **V3** (`v3.0.0`–`v3.3.0`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`). |
+| **V3** (`v3.0.0`–`v3.4.0`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`). |
 | **V4** | 📝 direncanakan | Event job + helper lease bersama → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Agent Lifecycle Controller: state machine agent multi-langkah (Architect → Builder → QA → Security → review manusia), menggantikan orkestrasi di n8n. |
 
 Riwayat rilis:
+- `v3.4.0`: `LLM_STREAM` (chat backend lewat SSE, digabung di worker). Wajib untuk combo 9router 0.5.128.
+  Default `false`, sehingga perilakunya sama dengan `v3.3.0`.
 - `v3.3.0`: persiapan rute cloud. `LLM_HEALTH_PATH` / `LLM_503_IS_LOADING` untuk backend proxy, field rute
   `provider` / `data_class`, job schema 3 (`data_class`, `source_client`), `GATEWAY_CLIENTS_JSON` (kind cloud harus
   diizinkan per klien), dan node n8n 0.3.0 (Data Class). Tanpa env baru, perilakunya sama dengan `v3.2.0`.
