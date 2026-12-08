@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     # Registry instance (keunikan WORKER_ID + observabilitas). Lease = 3 × interval.
     nats_registry_bucket: str = "AI_WORKERS"
     registry_interval: float = Field(default=15.0, ge=0.5, le=300)
+    # Slot pool: kapasitas backend LLM dibagi lintas instance lewat KV (mati = perilaku v1).
+    slot_pool_enabled: bool = False
+    backend_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+    nats_slots_bucket: str = "AI_LLM_SLOTS"
+    llm_backend_slots: int | None = Field(default=None, ge=1, le=64)  # kosong = GET /slots, lalu 1
+    slot_lease_seconds: float | None = Field(default=None, gt=0)  # kosong = max(30, 3 × heartbeat)
+    slot_poll_interval: float = Field(default=1.0, gt=0, le=30)
+    slot_fetch_timeout: float = Field(default=0.1, gt=0, le=5)
+    slot_idle_backoff: float = Field(default=1.0, ge=0, le=30)  # tidur acak [x, 2x] saat antrean kosong
     nats_ensure_stream: bool = False
     nats_create_stream_if_missing: bool = False
     nats_ack_wait: float = Field(default=60.0, ge=5)
@@ -156,6 +165,11 @@ class Settings(BaseSettings):
             raise ValueError("NATS_ACK_WAIT terlalu kecil untuk interval heartbeat")
         if self.lease_seconds < 2 * self.heartbeat_interval:
             raise ValueError("JOB_LEASE_SECONDS harus >= 2 × interval heartbeat (NATS_ACK_WAIT/4) agar renew sempat")
+        if self.slot_pool_enabled and not self.backend_id:
+            raise ValueError("SLOT_POOL_ENABLED=true butuh BACKEND_ID (mis. vm100-gptoss); tidak ada default agar "
+                             "dua backend berbeda tidak berbagi slot")
+        if self.slot_lease < 2 * self.heartbeat_interval:
+            raise ValueError("SLOT_LEASE_SECONDS harus >= 2 × interval heartbeat (NATS_ACK_WAIT/4) agar renew sempat")
         if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
             raise ValueError("TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus diisi bersamaan")
         if bool(self.gatus_url) != bool(self.gatus_token):
@@ -183,6 +197,15 @@ class Settings(BaseSettings):
         dalam hitungan puluhan detik (bukan `llm_queue_timeout + job_timeout` seperti v1).
         """
         return self.job_lease_seconds or max(30.0, 3 * self.heartbeat_interval)
+
+    @property
+    def slot_lease(self) -> float:
+        return self.slot_lease_seconds or max(30.0, 3 * self.heartbeat_interval)
+
+    @property
+    def slots_per_instance(self) -> int:
+        """Slot backend maksimum yang dipegang satu instance sekaligus (mode slot pool)."""
+        return min(self.worker_concurrency, self.llm_max_concurrency)
 
     @property
     def registry_lease_seconds(self) -> float:

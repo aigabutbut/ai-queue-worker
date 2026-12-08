@@ -83,8 +83,9 @@ class WorkerProc:
 
 
 class Stack:
-    def __init__(self, workdir: Path, nats_bin: str) -> None:
+    def __init__(self, workdir: Path, nats_bin: str, llama_slots: int = 1) -> None:
         self.workdir = workdir
+        self.llama_slots = llama_slots
         self.nats_bin = nats_bin
         self.nats_port = free_port()
         self.llama_port = free_port()
@@ -99,7 +100,8 @@ class Stack:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self._spawn([self.nats_bin, "-js", "-sd", str(self.workdir / "jsdata"), "-a", "127.0.0.1",
                      "-p", str(self.nats_port)], "nats.log")
-        self._spawn([sys.executable, "-I", str(HERE / "fake_llama.py"), str(self.llama_port)], "llama.log")
+        self._spawn([sys.executable, "-I", str(HERE / "fake_llama.py"), str(self.llama_port),
+                     str(self.llama_slots)], "llama.log")
         wait_port(self.nats_port)
         wait_port(self.llama_port)
 
@@ -204,6 +206,9 @@ class Stack:
     def llama_admin(self, action: str) -> None:
         req = urllib.request.Request(f"http://127.0.0.1:{self.llama_port}/admin/{action}", method="POST", data=b"")
         urllib.request.urlopen(req, timeout=5).close()
+
+    def llama_reset_max(self) -> None:
+        self.llama_admin("reset_max")
 
     def llama_calls(self, prompt: str) -> int:
         return self.llama_stats()["calls"].get(prompt, 0)

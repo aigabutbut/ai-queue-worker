@@ -152,9 +152,50 @@ Mulai v2 beberapa instance boleh memakai `NATS_DURABLE` + `NATS_SUBJECT` yang sa
 - Kebenaran status job dijaga pagar CAS: paling banyak satu hasil per `job_id` yang tercatat dan dikirim.
   Inference bisa saja berjalan dua kali saat takeover (worker lama beku lalu bangun), tetapi hasil kedua
   dibuang.
-- `LLM_MAX_CONCURRENCY` masih semaphore **per instance**. Dua instance ke backend llama.cpp yang sama
-  bisa menjalankan 2 × `LLM_MAX_CONCURRENCY` request; sesuaikan dengan `--parallel` backend.
-  Kapasitas bersama lintas instance (slot pool) menyusul, dan sifatnya *best-effort*.
+- Tanpa slot pool, `LLM_MAX_CONCURRENCY` adalah semaphore **per instance**: dua instance ke backend
+  llama.cpp yang sama bisa menjalankan 2 × `LLM_MAX_CONCURRENCY` request. Untuk membatasi lintas
+  instance, nyalakan [slot pool](#concurrency-sadar-resource-slot-pool).
+
+## Concurrency sadar-resource (slot pool)
+
+Sumber daya yang benar-benar terbatas adalah **slot inference backend** (llama.cpp `--parallel`, GPU).
+Dengan `SLOT_POOL_ENABLED=true`, semua instance yang menunjuk ke backend yang sama berbagi kapasitas
+lewat KV `AI_LLM_SLOTS`:
+
+- **`BACKEND_ID` wajib** dan harus sama untuk instance yang memakai backend yang sama, berbeda untuk GPU
+  lain (pola `^[a-z0-9][a-z0-9-]{0,47}$`, mis. `vm100-gptoss`, `pc-qwen`). Tidak ada default.
+- **Kapasitas** disimpan sekali di key `<backend_id>.cap`. Instance pertama mengisinya dari
+  `LLM_BACKEND_SLOTS`, atau dari `GET {LLM_BASE_URL}/slots` (jumlah slot), atau 1. Config menang atas
+  discovery; kalau keduanya berbeda hanya muncul warning. Instance yang start dengan `LLM_BACKEND_SLOTS`
+  berbeda menimpa nilai bersama (CAS + warning), instance lain ikut membacanya saat acquire.
+- Setiap job memegang satu slot `<backend_id>.<n>` (`{holder, nonce, job_id, lease_until, acquired_at}`)
+  dari sebelum fetch sampai ack/nak/DLQ/cancel. Lease `SLOT_LEASE_SECONDS` (default max(30, 3 ×
+  `NATS_ACK_WAIT`/4)) diperpanjang heartbeat. Slot instance yang mati bebas lagi setelah lease habis.
+  Semua tulis memakai CAS, jadi instance yang kehilangan slot tidak bisa membebaskan slot milik orang lain.
+- Satu instance memegang paling banyak `min(WORKER_CONCURRENCY, LLM_MAX_CONCURRENCY)` slot; semaphore
+  lokal dilewati. **Fairness:** instance mengambil slot lalu `fetch(batch=1)` dengan timeout
+  `SLOT_FETCH_TIMEOUT` (0,1 s). Antrean kosong → slot langsung dilepas dan instance tidur
+  `SLOT_IDLE_BACKOFF`–2×`SLOT_IDLE_BACKOFF` detik, jadi instance yang idle tidak menahan GPU.
+- Metric: `ai_worker_backend_slots{backend_id}`, `ai_worker_backend_slots_discovered{backend_id}` (-1 =
+  tidak diketahui), `ai_worker_slots_held`, `ai_worker_slot_wait_seconds`, `ai_worker_slot_lost_total`.
+
+**Batasan (AP / best-effort).** Dalam kondisi normal concurrent backend ≤ kapasitas. Saat partisi
+jaringan atau jam host meleset, instance yang terputus bisa kehilangan slot sementara request-nya tetap
+berjalan (tidak dibatalkan), sehingga concurrent sesaat bisa mencapai kapasitas + 1 selama paling lama
+`SLOT_LEASE_SECONDS`. Hasil job tetap benar karena dijaga pagar job (`ai_worker_fenced_total`). Slot
+pool **bukan pengganti** `--parallel` llama.cpp; tetap set `--parallel` sesuai VRAM. Asumsi jam sama
+dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar host.
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `SLOT_POOL_ENABLED` | `false` | `false` = perilaku v1 (fetch `batch=free` + semaphore lokal) |
+| `BACKEND_ID` | — | wajib bila slot pool aktif |
+| `NATS_SLOTS_BUCKET` | `AI_LLM_SLOTS` | KV bucket slot |
+| `LLM_BACKEND_SLOTS` | kosong | kapasitas backend; kosong = `GET /slots`, lalu 1 |
+| `SLOT_LEASE_SECONDS` | max(30, 3 × `NATS_ACK_WAIT`/4) | harus ≥ 2 × interval heartbeat |
+| `SLOT_POLL_INTERVAL` | `1` | jeda (+ jitter 0–50%) saat semua slot penuh |
+| `SLOT_FETCH_TIMEOUT` | `0.1` | timeout `fetch(batch=1)` saat memegang slot |
+| `SLOT_IDLE_BACKOFF` | `1` | tidur acak [x, 2x] detik saat antrean kosong |
 
 ## Graceful shutdown
 
@@ -330,7 +371,9 @@ external-endpoints:
 - Prometheus di `:9108/metrics` (`METRICS_PORT=0` untuk menonaktifkan):
   `ai_worker_jobs_processed_total{status}`, `ai_worker_jobs_failed_total{reason}`,
   `ai_worker_llm_latency_seconds`, `ai_worker_queue_wait_seconds`, `ai_worker_active_jobs`,
-  `ai_worker_llm_active_requests`, `ai_worker_llm_up`.
+  `ai_worker_llm_active_requests`, `ai_worker_llm_up`, `ai_worker_fenced_total{stage}`,
+  `ai_worker_info{...}`, dan metric slot pool (lihat
+  [Concurrency sadar-resource](#concurrency-sadar-resource-slot-pool)).
 - Telegram: kegagalan beruntun ≥ `ALERT_FAILURE_THRESHOLD`, llama.cpp tidak merespons
   (`LLM_HEALTH_FAIL_THRESHOLD` health check berturut), publish DLQ gagal, max-deliveries advisory, serta
   pesan pemulihan. Cooldown per jenis alert (`ALERT_COOLDOWN_SECONDS`). Kegagalan kirim hanya di-log.
@@ -346,6 +389,8 @@ src/ai_worker/
   worker.py      koneksi NATS, stream/consumer/KV, fetch loop, shutdown
   llm_client.py  klien llama.cpp + retry
   state.py       JobStateStore (JetStream KV, CAS)
+  registry.py    registry instance (KV AI_WORKERS)
+  slots.py       slot pool backend lintas instance (KV AI_LLM_SLOTS)
   sinks.py       FileSink (atomik) / NatsSink (PubAck)
   dlq.py         DeadLetterPublisher
   alerter.py     TelegramAlerter

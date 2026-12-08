@@ -52,4 +52,4 @@ extend-ignore = ["ASYNC109"]
 "scripts/*" = ["ASYNC110"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ai_worker", "agent_runner", "conftest", "e2e_stack"]
+known-first-party = ["ai_worker", "agent_runner", "conftest", "e2e_stack", "tcp_proxy"]

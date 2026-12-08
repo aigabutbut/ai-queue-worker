@@ -34,6 +34,17 @@ FENCED = Counter(
     "Tulis status job yang ditolak karena revisi KV sudah berubah (kepemilikan job hilang)",
     ["stage"],  # renew | completed | retry_wait | failed
 )
+SLOT_WAIT = Histogram(
+    "ai_worker_slot_wait_seconds",
+    "Waktu menunggu slot backend dari slot pool (lintas instance)",
+    buckets=(0.01, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120),
+)
+SLOT_LOST = Counter("ai_worker_slot_lost_total", "Slot backend yang diambil alih instance lain saat masih dipakai")
+SLOTS_HELD = Gauge("ai_worker_slots_held", "Slot backend yang sedang dipegang instance ini")
+BACKEND_SLOTS = Gauge("ai_worker_backend_slots", "Kapasitas efektif backend (key <backend_id>.cap)", ["backend_id"])
+BACKEND_SLOTS_DISCOVERED = Gauge(
+    "ai_worker_backend_slots_discovered", "Jumlah slot menurut GET /slots backend (-1 = tidak diketahui)",
+    ["backend_id"])
 ACTIVE_JOBS = Gauge("ai_worker_active_jobs", "Job yang sedang ditangani worker")
 LLM_ACTIVE = Gauge("ai_worker_llm_active_requests", "Request inference yang sedang berjalan")
 LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukses")

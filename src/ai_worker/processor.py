@@ -38,6 +38,7 @@ from .llm_client import LLMResponse
 from .log import bind, unbind
 from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, parse_job, utcnow
 from .sinks import ResultSink
+from .slots import Slot, SlotPool
 from .state import JobStateStore
 
 log = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ class JobProcessor:
         alerter: TelegramAlerter | MultiAlerter,
         llm_semaphore: asyncio.Semaphore | None = None,
         gate: LLMGate | None = None,
+        slot_pool: SlotPool | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._s = settings
@@ -103,6 +105,7 @@ class JobProcessor:
         self._alerter = alerter
         self._llm_sem = llm_semaphore or asyncio.Semaphore(settings.llm_max_concurrency)
         self.gate = gate or LLMGate()
+        self._slots = slot_pool
         self._active_jobs: set[str] = set()
 
     @property
@@ -110,14 +113,20 @@ class JobProcessor:
         return self._s.worker_id
 
     # ------------------------------------------------------------------ entry
-    async def handle(self, msg: JsMsg) -> None:
-        """Dipanggil segera setelah pesan diterima; heartbeat aktif sejak detik pertama."""
+    async def handle(self, msg: JsMsg, slot: Slot | None = None) -> None:
+        """Dipanggil segera setelah pesan diterima; heartbeat aktif sejak detik pertama.
+
+        `slot` (mode slot pool): slot backend yang sudah dipegang untuk pesan ini. Diperpanjang heartbeat dan
+        SELALU dilepas di akhir (ack, nak, DLQ, timeout, cancel).
+        """
         delivery_count, stream_seq = _delivery_info(msg)
         token = bind(delivery_count=delivery_count, stream_seq=stream_seq)
         metrics.ACTIVE_JOBS.inc()
-        ctx: dict[str, Any] = {"job_id": None, "lease": None, "attempts": 0, "timeouts": 0}
+        ctx: dict[str, Any] = {"job_id": None, "lease": None, "attempts": 0, "timeouts": 0, "slot": slot}
+        extra = [lambda: self._slots.renew(slot)] if slot is not None and self._slots is not None else None
         try:
-            async with Heartbeat(msg, self._s.heartbeat_interval, on_beat=lambda: self._renew(ctx["lease"])):
+            async with Heartbeat(msg, self._s.heartbeat_interval, on_beat=lambda: self._renew(ctx["lease"]),
+                                 extra_beats=extra):
                 await self._process(msg, delivery_count, stream_seq, ctx)
         except asyncio.CancelledError:
             log.warning("pemrosesan dibatalkan (shutdown), job dikembalikan ke antrean")
@@ -129,6 +138,8 @@ class JobProcessor:
         finally:
             if ctx["job_id"]:
                 self._active_jobs.discard(ctx["job_id"])
+            if slot is not None and self._slots is not None:
+                await self._slots.release(slot)
             metrics.ACTIVE_JOBS.dec()
             unbind(token)
 
@@ -146,6 +157,8 @@ class JobProcessor:
             return
 
         bind(job_id=job.job_id)
+        if ctx["slot"] is not None:
+            ctx["slot"].job_id = job.job_id
         if job.job_id in self._active_jobs:
             # Duplikat job_id sedang dikerjakan di worker ini.
             log.info("job_id yang sama sedang diproses, ditunda")
@@ -204,7 +217,7 @@ class JobProcessor:
         # 3. Inference.
         started = time.monotonic()
         try:
-            response = await self._run_inference(job)
+            response = await self._run_inference(job, local_sem=ctx["slot"] is None)
         except LLMQueueTimeoutError as exc:
             # Bukan kegagalan job: kapasitas GPU penuh. Attempt tidak dihitung.
             log.warning("slot inference penuh, job ditunda", extra={"error": str(exc)})
@@ -279,15 +292,17 @@ class JobProcessor:
         self._alerter.record_success()
         log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
 
-    async def _run_inference(self, job: JobRequest) -> LLMResponse:
+    async def _run_inference(self, job: JobRequest, *, local_sem: bool = True) -> LLMResponse:
+        """`local_sem=False` (mode slot pool): slot backend sudah dipegang, jangan antre semaphore lokal."""
         queued = time.monotonic()
         if not await self.gate.wait_available(self._s.llm_queue_timeout):
             raise LLMQueueTimeoutError(f"llama.cpp tidak tersedia > {self._s.llm_queue_timeout}s")
-        try:
-            async with asyncio.timeout(self._s.llm_queue_timeout):
-                await self._llm_sem.acquire()
-        except TimeoutError as exc:
-            raise LLMQueueTimeoutError(f"menunggu slot inference > {self._s.llm_queue_timeout}s") from exc
+        if local_sem:
+            try:
+                async with asyncio.timeout(self._s.llm_queue_timeout):
+                    await self._llm_sem.acquire()
+            except TimeoutError as exc:
+                raise LLMQueueTimeoutError(f"menunggu slot inference > {self._s.llm_queue_timeout}s") from exc
         metrics.QUEUE_WAIT.observe(time.monotonic() - queued)
         metrics.LLM_ACTIVE.inc()
         started = time.monotonic()
@@ -300,7 +315,8 @@ class JobProcessor:
         finally:
             metrics.LLM_LATENCY.observe(time.monotonic() - started)
             metrics.LLM_ACTIVE.dec()
-            self._llm_sem.release()
+            if local_sem:
+                self._llm_sem.release()
 
     # -------------------------------------------------------------- helpers
     def _completed_state(self, result: JobResult, attempts: int) -> JobState:

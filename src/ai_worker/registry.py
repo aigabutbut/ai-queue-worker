@@ -42,7 +42,7 @@ class WorkerRecord(BaseModel):
     version: str
     subject: str
     durable: str
-    backend_id: str | None = None  # diisi slot pool (Langkah 2)
+    backend_id: str | None = None  # diisi saat SLOT_POOL_ENABLED
     concurrency: int
     inflight: int = 0
     started_at: datetime = Field(default_factory=utcnow)
@@ -69,6 +69,7 @@ class InstanceRegistry:
         return WorkerRecord(
             worker_id=self._s.worker_id, instance_nonce=self.nonce, version=__version__,
             subject=self._s.nats_subject, durable=self._s.nats_durable, concurrency=self._s.worker_concurrency,
+            backend_id=self._s.backend_id if self._s.slot_pool_enabled else None,
             inflight=inflight, started_at=self._started_at,
             lease_until=self._clock() + self._s.registry_lease_seconds,
         ).model_dump_json().encode()
