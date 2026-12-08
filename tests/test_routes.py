@@ -226,14 +226,6 @@ async def test_worker_without_route_accepts_any_kind(make_harness, tmp_path):
     assert msg.actions[-1] == ("ack", None) and h.llm.calls == 1
 
 
-async def test_embedding_task_unsupported_for_now(make_harness, settings):
-    h = make_harness()
-    msg = FakeMsg({"job_id": "e1", "schema_version": 2, "task": "embedding", "input": ["halo"]})
-    await h.processor.handle(msg)
-    assert msg.actions == [("term", None)] and h.llm.calls == 0
-    assert h.js.on(settings.nats_dlq_subject)[0]["reason"] == "unsupported_task"
-
-
 @pytest.mark.parametrize("extra,msg", [
     ({"worker_route": "coding", "nats_subject": "jobs.ai.process"}, "NATS_SUBJECT"),
     ({"worker_route": "gambar", "nats_subject": "jobs.ai.process"}, "tidak ada di tabel"),

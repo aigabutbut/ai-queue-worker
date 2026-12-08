@@ -81,7 +81,7 @@ class JobRequest(BaseModel):
                                                                      max_length=EMBED_MAX_INPUTS)
 
     @model_validator(mode="after")
-    def _one_input(self) -> JobRequest:
+    def _one_input(self, info: ValidationInfo) -> JobRequest:
         used_v2 = [f for f in V2_FIELDS if getattr(self, f) is not None]
         if self.schema_version == 1 and used_v2:
             raise ValueError(f"field {', '.join(used_v2)} butuh schema_version 2")
@@ -90,6 +90,15 @@ class JobRequest(BaseModel):
                 raise ValueError("task 'embedding' butuh 'input' (daftar teks)")
             if self.messages is not None or self.prompt is not None or self.system_prompt is not None:
                 raise ValueError("task 'embedding' tidak memakai 'messages', 'prompt', atau 'system_prompt'")
+            ctx = info.context or {}
+            max_inputs, max_chars = ctx.get("embed_max_inputs"), ctx.get("embed_max_input_chars")
+            if max_inputs is not None and len(self.input) > max_inputs:
+                raise ValueError(f"'input' berisi {len(self.input)} teks, melebihi EMBED_MAX_INPUTS {max_inputs}")
+            if max_chars is not None:
+                longest = max(len(t) for t in self.input)
+                if longest > max_chars:
+                    raise ValueError(f"teks 'input' sepanjang {longest} karakter melebihi EMBED_MAX_INPUT_CHARS "
+                                     f"{max_chars}")
             return self
         if self.input is not None:
             raise ValueError("'input' hanya untuk task 'embedding'")
@@ -112,12 +121,15 @@ class JobRequest(BaseModel):
         return msgs
 
 
-def parse_job(data: bytes, *, max_bytes: int, max_tokens_cap: int) -> JobRequest:
+def parse_job(data: bytes, *, max_bytes: int, max_tokens_cap: int, embed_max_inputs: int | None = None,
+              embed_max_input_chars: int | None = None) -> JobRequest:
     """Validasi ukuran + schema. Selalu melempar InvalidJobError bila gagal."""
     if len(data) > max_bytes:
         raise InvalidJobError(f"payload {len(data)} byte melebihi batas {max_bytes}")
     try:
-        return JobRequest.model_validate_json(data, context={"max_tokens_cap": max_tokens_cap})
+        return JobRequest.model_validate_json(data, context={
+            "max_tokens_cap": max_tokens_cap, "embed_max_inputs": embed_max_inputs,
+            "embed_max_input_chars": embed_max_input_chars})
     except ValidationError as exc:
         errors = "; ".join(
             f"{'.'.join(str(p) for p in e['loc']) or '<root>'}: {e['msg']}" for e in exc.errors()[:5]
@@ -126,10 +138,13 @@ def parse_job(data: bytes, *, max_bytes: int, max_tokens_cap: int) -> JobRequest
 
 
 class JobResult(BaseModel):
-    schema_version: Literal[1] = SCHEMA_VERSION
+    schema_version: Literal[1, 2] = SCHEMA_VERSION  # 2 = hasil embedding
     job_id: str
     status: Literal["completed"] = "completed"
-    output: str
+    output: str  # teks jawaban; "" untuk embedding
+    output_type: Literal["text", "embedding"] = "text"
+    embedding: list[list[float]] | None = None  # satu vektor per teks `input`, urutan sama
+    dim: int | None = None
     model: str | None = None
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
@@ -139,6 +154,19 @@ class JobResult(BaseModel):
     worker_id: str
     completed_at: datetime = Field(default_factory=utcnow)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ResultRef(BaseModel):
+    """Lokasi hasil yang terlalu besar untuk KV (ditulis ke sink SEBELUM status COMPLETED di KV).
+
+    `sha256`/`size` dihitung dari JSON ringkas hasil (`JobResult.model_dump_json()`), sama dengan isi pesan NATS.
+    """
+
+    file: str | None = None  # path file hasil (OUTPUT_MODE file/both)
+    subject: str | None = None  # subject NATS hasil (OUTPUT_MODE nats/both)
+    stream_seq: int | None = None  # sequence pesan hasil di stream (untuk dibaca ulang)
+    size: int
+    sha256: str
 
 
 class JobStatus(StrEnum):
@@ -163,6 +191,7 @@ class JobState(BaseModel):
     error: str | None = None
     result: JobResult | None = None
     result_stored: bool = False
+    result_ref: ResultRef | None = None  # hasil besar: dibaca ulang dari sink saat replay
 
     @field_validator("status", mode="before")
     @classmethod

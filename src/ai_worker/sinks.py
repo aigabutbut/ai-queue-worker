@@ -1,27 +1,50 @@
-"""Tujuan hasil job: file JSON (atomik) dan/atau subject NATS `jobs.ai.completed`."""
+"""Tujuan hasil job: file JSON (atomik) dan/atau subject NATS `jobs.ai.completed`.
+
+`deliver` mengembalikan lokasi hasil (`file`, `subject`, `stream_seq`) agar hasil yang terlalu besar untuk KV
+bisa dirujuk (`ResultRef`) dan dibaca ulang lewat `load` saat redelivery.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+from pydantic import ValidationError
 
 from .config import Settings
-from .models import JobResult
+from .models import JobResult, ResultRef
 
 log = logging.getLogger(__name__)
 
 
+Location = dict[str, Any]  # {"file": path} / {"subject": s, "stream_seq": n}
+
+
 class ResultSink(Protocol):
-    async def deliver(self, result: JobResult) -> None: ...
+    async def deliver(self, result: JobResult) -> Location | None: ...
 
 
 class JetStreamPublisher(Protocol):
     async def publish(self, subject: str, payload: bytes = b"", timeout: float | None = None,
                       stream: str | None = None, headers: dict | None = None): ...
+
+
+def _parse_result(raw: bytes | str, ref: ResultRef) -> JobResult | None:
+    """Hasil dari sink, hanya bila isinya cocok dengan sha256 di referensi."""
+    try:
+        result = JobResult.model_validate_json(raw)
+    except ValidationError as exc:
+        log.error("hasil di sink tidak terbaca", extra={"error": repr(exc)[:300]})
+        return None
+    if hashlib.sha256(result.model_dump_json().encode()).hexdigest() != ref.sha256:
+        log.error("hasil di sink tidak cocok dengan sha256 referensi", extra={"job_id": result.job_id})
+        return None
+    return result
 
 
 class FileSink:
@@ -48,28 +71,53 @@ class FileSink:
             raise
         return target
 
-    async def deliver(self, result: JobResult) -> None:
+    async def deliver(self, result: JobResult) -> Location:
         path = await asyncio.to_thread(self._write, result)
         log.debug("hasil ditulis ke file", extra={"path": str(path)})
+        return {"file": str(path)}
+
+    async def load(self, ref: ResultRef) -> JobResult | None:
+        if not ref.file:
+            return None
+        try:
+            raw = await asyncio.to_thread(Path(ref.file).read_bytes)
+        except OSError as exc:
+            log.warning("file hasil tidak terbaca", extra={"path": ref.file, "error": repr(exc)})
+            return None
+        return _parse_result(raw, ref)
 
 
 class NatsSink:
     """Publish ke JetStream dan tunggu PubAck. `Nats-Msg-Id=job_id` → dedup saat redelivery."""
 
-    def __init__(self, js: JetStreamPublisher, subject: str, timeout: float) -> None:
+    def __init__(self, js: JetStreamPublisher, subject: str, timeout: float, stream: str | None = None) -> None:
         self._js = js
         self._subject = subject
         self._timeout = timeout
+        self._stream = stream
 
-    async def deliver(self, result: JobResult) -> None:
+    async def deliver(self, result: JobResult) -> Location:
         ack = await self._js.publish(
             self._subject,
             result.model_dump_json().encode(),
             timeout=self._timeout,
             headers={"Nats-Msg-Id": f"result-{result.job_id}"},
         )
-        log.debug("hasil dipublish", extra={"subject": self._subject, "seq": getattr(ack, "seq", None),
+        seq = getattr(ack, "seq", None)
+        log.debug("hasil dipublish", extra={"subject": self._subject, "seq": seq,
                                             "duplicate": getattr(ack, "duplicate", None)})
+        return {"subject": self._subject, "stream_seq": seq}
+
+    async def load(self, ref: ResultRef) -> JobResult | None:
+        get_msg = getattr(self._js, "get_msg", None)
+        if ref.stream_seq is None or self._stream is None or get_msg is None:
+            return None
+        try:
+            msg = await get_msg(self._stream, seq=ref.stream_seq)
+        except Exception as exc:  # pesan sudah hilang (limit/TTL stream) atau NATS putus
+            log.warning("pesan hasil tidak terbaca dari stream", extra={"seq": ref.stream_seq, "error": repr(exc)})
+            return None
+        return _parse_result(msg.data, ref)
 
 
 class MultiSink:
@@ -78,10 +126,21 @@ class MultiSink:
             raise ValueError("minimal satu sink")
         self._sinks = sinks
 
-    async def deliver(self, result: JobResult) -> None:
+    async def deliver(self, result: JobResult) -> Location:
         # Berurutan: file dulu (lokal, murah), lalu NATS. Error apa pun diteruskan → nak.
+        where: Location = {}
         for sink in self._sinks:
-            await sink.deliver(result)
+            where.update(await sink.deliver(result) or {})
+        return where
+
+    async def load(self, ref: ResultRef) -> JobResult | None:
+        """Baca ulang hasil dari sink pertama yang masih punya salinan utuh (file dulu, lalu stream)."""
+        for sink in self._sinks:
+            loader = getattr(sink, "load", None)
+            result = await loader(ref) if loader is not None else None
+            if result is not None:
+                return result
+        return None
 
 
 def build_sink(settings: Settings, js: JetStreamPublisher) -> MultiSink:
@@ -89,5 +148,6 @@ def build_sink(settings: Settings, js: JetStreamPublisher) -> MultiSink:
     if settings.writes_file:
         sinks.append(FileSink(settings.output_dir))
     if settings.publishes_nats:
-        sinks.append(NatsSink(js, settings.nats_completed_subject, settings.nats_publish_timeout))
+        sinks.append(NatsSink(js, settings.nats_completed_subject, settings.nats_publish_timeout,
+                              stream=settings.nats_stream))
     return MultiSink(sinks)

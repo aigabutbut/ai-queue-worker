@@ -1,4 +1,4 @@
-"""Klien llama.cpp (OpenAI-compatible `/v1/chat/completions`)."""
+"""Klien llama.cpp (OpenAI-compatible `/v1/chat/completions` dan `/v1/embeddings`)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,18 @@ class LLMResponse:
     usage: dict[str, Any] | None
     attempts: int
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
+
+
+@dataclass(slots=True)
+class EmbeddingResponse:
+    vectors: list[list[float]]
+    model: str | None
+    usage: dict[str, Any] | None
+    attempts: int
+
+    @property
+    def dim(self) -> int:
+        return len(self.vectors[0]) if self.vectors else 0
 
 
 def _retry_after(resp: httpx.Response) -> float | None:
@@ -68,9 +80,10 @@ class LlamaClient:
             **params,
         }
 
-    async def _call_once(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+        """POST + pemetaan error transport/HTTP yang sama untuk chat dan embedding."""
         try:
-            resp = await self._client.post("/v1/chat/completions", json=payload)
+            resp = await self._client.post(path, json=payload)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             raise TransientLLMError(f"llama.cpp tidak bisa dihubungi: {exc!r}", unavailable=True) from exc
         except httpx.TimeoutException as exc:
@@ -85,6 +98,10 @@ class LlamaClient:
             )
         if resp.status_code >= 400:
             raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}")
+        return resp
+
+    async def _call_once(self, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = await self._post("/v1/chat/completions", payload)
         try:
             body = resp.json()
             choice = body["choices"][0]
@@ -109,15 +126,14 @@ class LlamaClient:
             raise TransientLLMError(f"model mengembalikan jawaban kosong (finish_reason={choice.get('finish_reason')})")
         return body
 
-    async def chat(self, job: JobRequest) -> LLMResponse:
-        payload = self.build_payload(job)
+    async def _with_retry(self, call: Any) -> tuple[Any, int]:
         last_attempt = 0
 
-        async def attempt(n: int) -> dict[str, Any]:
+        async def attempt(n: int) -> Any:
             nonlocal last_attempt
             last_attempt = n
             with log_context(llm_attempt=n):
-                return await self._call_once(payload)
+                return await call()
 
         def on_retry(n: int, exc: BaseException, delay: float) -> None:
             log.warning(
@@ -132,6 +148,11 @@ class LlamaClient:
             max_delay=self._s.llm_backoff_max,
             on_retry=on_retry,
         )
+        return body, last_attempt
+
+    async def chat(self, job: JobRequest) -> LLMResponse:
+        payload = self.build_payload(job)
+        body, last_attempt = await self._with_retry(lambda: self._call_once(payload))
         choice = body["choices"][0]
         return LLMResponse(
             content=choice["message"]["content"],
@@ -141,6 +162,32 @@ class LlamaClient:
             attempts=last_attempt,
             raw=body,
         )
+
+    async def _embed_once(self, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = await self._post("/v1/embeddings", payload)
+        expected = len(payload["input"])
+        try:
+            body = resp.json()
+            items = sorted(body["data"], key=lambda d: d.get("index", 0))
+            vectors = [[float(x) for x in item["embedding"]] for item in items]
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Mis. llama-server tanpa --pooling (vektor per token, list bersarang) atau bukan --embedding.
+            raise PermanentJobError(f"respons /v1/embeddings tidak valid (cek --embedding/--pooling): {exc!r}") \
+                from exc
+        if len(vectors) != expected:
+            raise TransientLLMError(f"/v1/embeddings mengembalikan {len(vectors)} vektor untuk {expected} input")
+        dims = {len(v) for v in vectors}
+        if len(dims) != 1 or 0 in dims:
+            raise PermanentJobError(f"dimensi vektor embedding tidak seragam/kosong: {sorted(dims)}")
+        body["_vectors"] = vectors
+        return body
+
+    async def embeddings(self, job: JobRequest) -> EmbeddingResponse:
+        """`POST /v1/embeddings` (llama-server `--embedding`): satu vektor per teks `job.input`."""
+        payload = {"model": job.model or self._s.llm_model, "input": list(job.input or [])}
+        body, last_attempt = await self._with_retry(lambda: self._embed_once(payload))
+        return EmbeddingResponse(vectors=body["_vectors"], model=body.get("model"), usage=body.get("usage"),
+                                 attempts=last_attempt)
 
     async def discover_slots(self) -> int | None:
         """Jumlah slot paralel llama.cpp dari `GET /slots` (list per slot). None = tidak diketahui.

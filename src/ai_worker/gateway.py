@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
@@ -36,7 +37,7 @@ from pydantic import ValidationError
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
-from .models import V2_FIELDS, JobRequest, JobState, JobStatus, parse_job
+from .models import V2_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
 from .sinks import JetStreamPublisher
 from .state import JobStateStore
 
@@ -49,18 +50,23 @@ POLL_INTERVAL = 0.5
 SETTINGS_KEY: web.AppKey[Settings] = web.AppKey("settings", Settings)
 
 
-def job_view(job_id: str, state: JobState | None) -> dict[str, Any]:
+def job_view(job_id: str, state: JobState | None, loaded: JobResult | None = None) -> dict[str, Any]:
+    """`loaded`: hasil besar yang dibaca dari stream lewat `result_ref` (tidak ada di KV)."""
     if state is None:
         return {"job_id": job_id, "status": "unknown", "attempts": 0, "error": None, "result": None}
-    return {
+    result = state.result or loaded
+    view = {
         "job_id": job_id,
         "status": str(state.status),
         "attempts": state.attempts,
         "error": state.error,
-        "result": state.result.model_dump(mode="json") if state.result else None,
+        "result": result.model_dump(mode="json") if result else None,
         "result_stored": state.result_stored if state.status == JobStatus.COMPLETED else None,
         "updated_at": state.updated_at.isoformat(),
     }
+    if state.result_ref is not None:
+        view["result_ref"] = state.result_ref.model_dump(mode="json")
+    return view
 
 
 class Gateway:
@@ -144,7 +150,9 @@ class Gateway:
                 data["schema_version"] = 2
         payload = json.dumps(data).encode()
         try:
-            job = parse_job(payload, max_bytes=self.s.max_payload_bytes, max_tokens_cap=self.s.llm_max_tokens_cap)
+            job = parse_job(payload, max_bytes=self.s.max_payload_bytes, max_tokens_cap=self.s.llm_max_tokens_cap,
+                            embed_max_inputs=self.s.embed_max_inputs,
+                            embed_max_input_chars=self.s.embed_max_input_chars)
         except InvalidJobError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         try:
@@ -171,6 +179,22 @@ class Gateway:
             log.warning("NATS tidak tersedia saat menerima job", extra={"job_id": job.job_id, "error": repr(exc)})
             return self._unavailable(job.job_id, "job belum tentu diterima")
         return await self._respond(job.job_id, wait)
+
+    async def _load_ref(self, state: JobState | None) -> JobResult | None:
+        """Hasil besar (tidak muat di KV): baca pesan hasil dari stream, verifikasi sha256. Gagal = None."""
+        ref = state.result_ref if state is not None and state.result is None else None
+        get_msg = getattr(self.js, "get_msg", None)
+        if ref is None or ref.stream_seq is None or get_msg is None:
+            return None
+        try:
+            msg = await get_msg(self.s.nats_stream, seq=ref.stream_seq)
+            if hashlib.sha256(msg.data).hexdigest() != ref.sha256:
+                log.warning("hasil di stream tidak cocok dengan result_ref", extra={"seq": ref.stream_seq})
+                return None
+            return JobResult.model_validate_json(msg.data)
+        except Exception as exc:  # pesan sudah hilang (limit/TTL stream), NATS putus, dsb.
+            log.warning("hasil besar tidak terbaca dari stream", extra={"seq": ref.stream_seq, "error": repr(exc)})
+            return None
 
     @staticmethod
     def _unavailable(job_id: str, detail: str) -> web.Response:
@@ -204,7 +228,7 @@ class Gateway:
                 await asyncio.wait_for(self.stopping.wait(), POLL_INTERVAL)
         if not read_ok:
             return self._unavailable(job_id, "status job tidak terbaca")
-        body = job_view(job_id, state)
+        body = job_view(job_id, state, await self._load_ref(state))
         if state is None:
             return web.json_response(body, status=unknown_status)
         return web.json_response(body, status=200 if state.status in TERMINAL else 202)

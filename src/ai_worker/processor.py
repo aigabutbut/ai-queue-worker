@@ -13,6 +13,7 @@ Aturan:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import time
@@ -34,9 +35,9 @@ from .errors import (
 )
 from .gate import LLMGate
 from .heartbeat import Heartbeat
-from .llm_client import LLMResponse
+from .llm_client import EmbeddingResponse, LLMResponse
 from .log import bind, unbind
-from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, parse_job, utcnow
+from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, ResultRef, parse_job, utcnow
 from .sinks import ResultSink
 from .slots import Slot, SlotPool
 from .state import JobStateStore
@@ -48,6 +49,7 @@ CANCEL_CLEANUP_TIMEOUT = 5.0
 
 class ChatBackend(Protocol):
     async def chat(self, job: JobRequest) -> LLMResponse: ...
+    async def embeddings(self, job: JobRequest) -> EmbeddingResponse: ...
 
 
 class JsMsg(Protocol):
@@ -149,7 +151,9 @@ class JobProcessor:
         # 1. Validasi payload.
         try:
             job = parse_job(msg.data, max_bytes=self._s.max_payload_bytes,
-                            max_tokens_cap=self._s.llm_max_tokens_cap)
+                            max_tokens_cap=self._s.llm_max_tokens_cap,
+                            embed_max_inputs=self._s.embed_max_inputs,
+                            embed_max_input_chars=self._s.embed_max_input_chars)
         except InvalidJobError as exc:
             log.warning("job tidak valid", extra={"error": str(exc)})
             metrics.JOBS_FAILED.labels("invalid_job").inc()
@@ -164,11 +168,6 @@ class JobProcessor:
             log.warning("job untuk rute lain", extra={"kind": job.kind, "served_kind": served})
             metrics.JOBS_FAILED.labels("wrong_route").inc()
             await self._dead_letter(msg, job, "wrong_route", f"kind {job.kind!r} bukan rute worker ini ({served!r})",
-                                    0, delivery_count, stream_seq)
-            return
-        if job.is_embedding:
-            metrics.JOBS_FAILED.labels("unsupported_task").inc()
-            await self._dead_letter(msg, job, "unsupported_task", "task 'embedding' belum didukung worker ini",
                                     0, delivery_count, stream_seq)
             return
         if ctx["slot"] is not None:
@@ -284,29 +283,44 @@ class JobProcessor:
             return
 
         # 4. Hasil durabel → ack.
-        result = JobResult(
-            job_id=job.job_id,
-            output=response.content,
-            model=response.model,
-            finish_reason=response.finish_reason,
-            usage=response.usage,
-            attempt=attempts,
-            llm_attempts=response.attempts,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            worker_id=self.worker_id,
-            metadata=job.metadata,
-        )
-        if not await self._write_fenced(lease, self._completed_state(result, attempts), "completed"):
-            # Worker lain sudah memegang job: hasil ini dibuang, pemilik baru yang menyelesaikan.
-            await msg.nak(delay=None)
-            return
-        await self._sink.deliver(result)
+        common = dict(job_id=job.job_id, model=response.model, usage=response.usage, attempt=attempts,
+                      llm_attempts=response.attempts, duration_ms=int((time.monotonic() - started) * 1000),
+                      worker_id=self.worker_id, metadata=job.metadata)
+        if isinstance(response, EmbeddingResponse):
+            result = JobResult(schema_version=2, output="", output_type="embedding", embedding=response.vectors,
+                               dim=response.dim, **common)
+        else:
+            result = JobResult(output=response.content, finish_reason=response.finish_reason, **common)
+        state = self._completed_state(result, attempts)
+        if state.result_stored:
+            # Muat di KV (urutan v1): KV CAS = titik commit, worker yang sudah dipagari tidak mengirim apa pun.
+            if not await self._write_fenced(lease, state, "completed"):
+                # Worker lain sudah memegang job: hasil ini dibuang, pemilik baru yang menyelesaikan.
+                await msg.nak(delay=None)
+                return
+            await self._sink.deliver(result)
+        else:
+            # Tidak muat di KV: sink DULU (idempotent per job_id), lalu KV COMPLETED + referensi, lalu ack.
+            # Kalau KV gagal setelah sink, redelivery menulis ulang ke sink → konsumen bisa menerima hasil
+            # ganda (at-least-once), tetapi hasil tidak pernah hilang.
+            if lease.fenced:
+                await msg.nak(delay=None)
+                return
+            where = await self._sink.deliver(result) or {}
+            raw = result.model_dump_json().encode()
+            state = state.model_copy(update={"result_ref": ResultRef(
+                file=where.get("file"), subject=where.get("subject"), stream_seq=where.get("stream_seq"),
+                size=len(raw), sha256=hashlib.sha256(raw).hexdigest())})
+            if not await self._write_fenced(lease, state, "completed"):
+                await msg.nak(delay=None)
+                return
         await msg.ack()
         metrics.JOBS_PROCESSED.labels("completed").inc()
         self._alerter.record_success()
         log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
 
-    async def _run_inference(self, job: JobRequest, *, local_sem: bool = True) -> LLMResponse:
+    async def _run_inference(self, job: JobRequest, *,
+                             local_sem: bool = True) -> LLMResponse | EmbeddingResponse:
         """`local_sem=False` (mode slot pool): slot backend sudah dipegang, jangan antre semaphore lokal."""
         queued = time.monotonic()
         if not await self.gate.wait_available(self._s.llm_queue_timeout):
@@ -323,6 +337,8 @@ class JobProcessor:
         try:
             try:
                 async with asyncio.timeout(self._s.job_timeout):
+                    if job.is_embedding:
+                        return await self._llm.embeddings(job)
                     return await self._llm.chat(job)
             except TimeoutError as exc:
                 raise JobTimeoutError(f"inference melebihi JOB_TIMEOUT {self._s.job_timeout}s") from exc
@@ -337,7 +353,7 @@ class JobProcessor:
         state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
                          result=result, result_stored=True)
         if len(state.model_dump_json()) > self._s.kv_max_result_bytes:
-            log.warning("hasil terlalu besar untuk KV, hanya status yang disimpan")
+            log.info("hasil terlalu besar untuk KV: ditulis ke sink dulu, KV menyimpan referensinya")
             state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
                              result_stored=False)
         return state
@@ -346,6 +362,15 @@ class JobProcessor:
         if state.result_stored and state.result is not None:
             log.info("job sudah selesai, kirim ulang hasil tersimpan (tanpa inference)")
             await self._sink.deliver(state.result)
+        elif state.result_ref is not None:
+            loader = getattr(self._sink, "load", None)
+            result = await loader(state.result_ref) if loader is not None else None
+            if result is None:
+                log.error("job sudah selesai tetapi hasil di sink tidak bisa dibaca ulang, ack saja",
+                          extra={"result_ref": state.result_ref.model_dump()})
+                return
+            log.info("job sudah selesai, kirim ulang hasil dari sink (tanpa inference)")
+            await self._sink.deliver(result)
         else:
             log.warning("job sudah selesai tetapi hasil tidak tersimpan di KV, ack saja")
 

@@ -7,6 +7,8 @@ Perilaku dikendalikan isi prompt (pesan terakhir):
   SLOW:<n>       -> tidur n detik lalu sukses
   SLOWONCE:<n>   -> panggilan pertama tidur n detik, berikutnya cepat
   lainnya        -> sukses, output "echo:<prompt>"
+`POST /v1/embeddings`: satu vektor per teks `input`; dimensi 8, atau <n> bila teks pertama diawali `DIM:<n>:`.
+Panggilan dicatat di `calls` dengan key `EMB:<teks pertama>`.
 `POST /admin/down` / `POST /admin/up` menirukan llama.cpp mati / memuat model (semua request → 503).
 `GET /slots` mengembalikan list sepanjang <slots> (seperti llama.cpp `--parallel`).
 
@@ -88,7 +90,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, {"error": {"code": 503, "message": "Loading model"}})
         self._track(1)
         try:
-            self._chat(body)
+            if self.path == "/v1/embeddings":
+                self._embed(body)
+            else:
+                self._chat(body)
         finally:
             self._track(-1)
 
@@ -98,6 +103,17 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             active += delta
             max_active = max(max_active, active)
+
+    def _embed(self, body: dict) -> None:
+        texts = body["input"]
+        with lock:
+            calls[f"EMB:{texts[0]}"] += 1
+        dim = int(texts[0].split(":")[1]) if texts[0].startswith("DIM:") else 8
+        data = [{"object": "embedding", "index": i,
+                 "embedding": [round((i + 1) * 0.001 * (j + 1), 6) for j in range(dim)]}
+                for i in range(len(texts))]
+        return self._send(200, {"object": "list", "model": body["model"], "data": data,
+                                "usage": {"prompt_tokens": len(texts), "total_tokens": len(texts)}})
 
     def _chat(self, body: dict) -> None:
         prompt = body["messages"][-1]["content"]
