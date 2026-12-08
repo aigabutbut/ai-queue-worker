@@ -31,6 +31,13 @@ tetap jalan di gateway V2. Gateway yang belum punya `/v1/routes` atau tidak mema
 Default Route. Kind yang tidak dikenal ditolak gateway dengan HTTP 400. Node tidak mengisi `schema_version`,
 karena gateway V3 mengisinya sendiri.
 
+### Data Class (0.3.0)
+Field **Data Class** (bawaan **Sensitive**) menandai isi job. Rute cloud (`provider: cloud` di `GET /v1/routes`,
+ditandai *CLOUD* di daftar Job Kind) hanya menerima job **Normal**; job Sensitive ke rute cloud ditolak gateway
+dengan HTTP 403. Sensitive tidak mengubah payload sama sekali, jadi tetap kompatibel dengan gateway lama. Pilih
+Normal hanya untuk data yang bukan data pribadi (bukan e-mail, data pengguna, atau rahasia). Credential dengan key
+klien yang diizinkan memakai kind cloud diatur di gateway (`GATEWAY_CLIENTS_JSON`).
+
 ### Embedding (0.2.0)
 Isi **Texts** dengan satu teks per baris, atau array JSON berisi string lewat expression, misalnya
 `={{ $json.chunks }}`. Baris kosong dibuang, dan maksimal 256 teks per job (gateway bisa membatasi lebih kecil

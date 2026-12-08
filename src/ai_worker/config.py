@@ -6,11 +6,12 @@ import json
 import socket
 from enum import StrEnum
 from functools import cached_property
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from .clients import ClientError, ClientTable
 from .routes import KIND_PATTERN, RouteError, RouteTable
 
 
@@ -105,6 +106,9 @@ class Settings(BaseSettings):
     # llama.cpp mengembalikan 503 saat memuat model → job ditunda tanpa menghitung percobaan. Proxy cloud memakai
     # 503 untuk "upstream gagal"; set false agar 503 menjadi error transient biasa (dihitung, backoff, gate tetap).
     llm_503_is_loading: bool = True
+    # Jenis backend worker ini. Harus sama dengan `provider` rute WORKER_ROUTE (gagal start bila beda), sehingga
+    # worker ke proxy cloud tidak bisa melayani rute lokal (atau sebaliknya) karena salah konfigurasi.
+    llm_provider: Literal["local", "cloud"] = "local"
     llm_health_fail_threshold: int = Field(default=3, ge=1)
     llm_unavailable_nak_delay: float = Field(default=10.0, ge=0)
     llm_down_poll_interval: float = Field(default=2.0, gt=0)
@@ -129,6 +133,8 @@ class Settings(BaseSettings):
     gateway_host: str = "0.0.0.0"
     gateway_port: int = Field(default=8088, ge=1, le=65535)
     gateway_api_key: SecretStr | None = None
+    # Klien bernama + kind yang boleh dipakai (lihat clients.py). Isinya hash key, bukan key.
+    gateway_clients_json: str | None = None
     gateway_max_wait: float = Field(default=600.0, ge=0)
 
     # --- operasional -------------------------------------------------------
@@ -139,6 +145,7 @@ class Settings(BaseSettings):
     alive_file: str = "/tmp/worker.alive"
 
     _route_table: RouteTable | None = PrivateAttr(default=None)
+    _client_table: ClientTable | None = PrivateAttr(default=None)
 
     @field_validator("nats_stream_subjects", mode="before")
     @classmethod
@@ -209,6 +216,13 @@ class Settings(BaseSettings):
             raise ValueError(str(exc)) from None
         if self._route_table is not None and self.default_kind not in self._route_table:
             raise ValueError(f"DEFAULT_KIND {self.default_kind!r} tidak ada di tabel rute")
+        try:
+            self._client_table = ClientTable.parse(
+                self.gateway_clients_json,
+                legacy_key=self.gateway_api_key.get_secret_value() if self.gateway_api_key else None,
+                routes=self._route_table)
+        except ClientError as exc:
+            raise ValueError(str(exc)) from None
         if "{worker_id}" in self.gatus_external_key and "worker_id" not in self.model_fields_set:
             raise ValueError("GATUS_EXTERNAL_KEY memakai {worker_id}: set WORKER_ID eksplisit (bukan hostname "
                              "otomatis) agar key Gatus per instance stabil")
@@ -219,6 +233,11 @@ class Settings(BaseSettings):
     def route_table(self) -> RouteTable | None:
         """Tabel rute (None = routing tidak dikonfigurasi, gateway berperilaku v1)."""
         return self._route_table
+
+    @property
+    def client_table(self) -> ClientTable:
+        """Klien gateway (kosong = gateway tanpa autentikasi)."""
+        return self._client_table if self._client_table is not None else ClientTable({})
 
     @property
     def served_kind(self) -> str | None:

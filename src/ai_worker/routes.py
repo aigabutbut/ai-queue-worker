@@ -9,6 +9,10 @@ Aturan:
 * subject: `jobs.ai.kind.<kind>`, kecuali alias lama `jobs.ai.process` (hanya rute `general`) dan
   `jobs.ai.heavy` (hanya rute `heavy`). Subject cadangan ditolak, subject antar-rute harus unik, dan setiap
   subject harus tercakup subject stream (`NATS_STREAM_SUBJECTS`), sehingga stream tidak perlu diubah.
+* kebijakan data (Langkah 13.1b): `provider` = `local` (default) | `cloud`, `data_class` = `sensitive` (default) |
+  `normal`. Rute `cloud` wajib `data_class: normal` dan subject `jobs.ai.cloud.<nama>` (prefix sendiri, sehingga ACL
+  NATS untuk rute cloud bisa dipisah); rute lokal tidak boleh memakai prefix itu. `data_class` rute adalah label
+  kebijakan: job ke rute cloud tetap wajib menyatakan `data_class: normal` sendiri (lihat models.JobRequest).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 KIND_PATTERN = r"^[a-z][a-z0-9-]{1,31}$"
 KIND_PREFIX = "jobs.ai.kind."
+CLOUD_PREFIX = "jobs.ai.cloud."
 RESERVED_KINDS = frozenset({"completed", "dlq", "kind", "events"})
 RESERVED_SUBJECTS = frozenset({"jobs.ai.completed", "jobs.ai.dlq", "jobs.ai.kind"})
 ALIAS_SUBJECTS = {"jobs.ai.process": "general", "jobs.ai.heavy": "heavy"}
@@ -39,6 +44,12 @@ class Route(BaseModel):
     subject: str = Field(min_length=1)
     backend_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
     task: Literal["chat", "embedding"] = "chat"
+    provider: Literal["local", "cloud"] = "local"
+    data_class: Literal["sensitive", "normal"] = "sensitive"
+
+    @property
+    def is_cloud(self) -> bool:
+        return self.provider == "cloud"
 
 
 def subject_matches(pattern: str, subject: str) -> bool:
@@ -89,9 +100,16 @@ class RouteTable:
                 where = ".".join(str(p) for p in first["loc"]) or "<rute>"
                 raise RouteError(f"rute {kind!r}: {where}: {first['msg']}") from None
             subj = route.subject
+            if route.is_cloud and route.data_class != "normal":
+                raise RouteError(f"rute {kind!r}: provider cloud wajib data_class 'normal'")
             if subj in reserved:
                 raise RouteError(f"rute {kind!r}: subject {subj!r} dicadangkan")
-            if subj in ALIAS_SUBJECTS:
+            if route.is_cloud:
+                name = subj[len(CLOUD_PREFIX):] if subj.startswith(CLOUD_PREFIX) else ""
+                if not _KIND_RE.match(name):
+                    raise RouteError(f"rute {kind!r}: rute cloud harus memakai subject {CLOUD_PREFIX}<nama> "
+                                     f"(nama sesuai pola {KIND_PATTERN})")
+            elif subj in ALIAS_SUBJECTS:
                 if ALIAS_SUBJECTS[subj] != kind:
                     raise RouteError(f"rute {kind!r}: subject alias {subj!r} hanya untuk rute "
                                      f"{ALIAS_SUBJECTS[subj]!r}")
@@ -123,5 +141,6 @@ class RouteTable:
 
     def public_view(self) -> list[dict[str, str]]:
         """Untuk `GET /v1/routes`: tanpa URL backend (memang tidak disimpan di tabel)."""
-        return [{"kind": k, "subject": r.subject, "backend_id": r.backend_id, "task": r.task}
+        return [{"kind": k, "subject": r.subject, "backend_id": r.backend_id, "task": r.task,
+                 "provider": r.provider, "data_class": r.data_class}
                 for k, r in sorted(self.routes.items())]

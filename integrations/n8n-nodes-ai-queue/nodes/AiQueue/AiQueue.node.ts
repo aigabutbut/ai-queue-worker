@@ -17,6 +17,7 @@ import {
 	type GatewayRequest,
 	type GatewayResponse,
 	JOB_ID_PATTERN,
+	applyDataClass,
 	applyKind,
 	generateJobId,
 	isTerminal,
@@ -85,6 +86,27 @@ const jobFields: INodeProperties[] = [
 		default: '',
 		displayOptions: { show: { operation: ['embed'] } },
 		description: `${kindDescription} Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>`,
+	},
+	{
+		displayName: 'Data Class',
+		name: 'dataClass',
+		type: 'options',
+		options: [
+			{
+				name: 'Sensitive',
+				value: 'sensitive',
+				description: 'Local models only. The job is sent unchanged (default).',
+			},
+			{
+				name: 'Normal',
+				value: 'normal',
+				description: 'Not personal or private data: the job may go to a cloud route',
+			},
+		],
+		default: 'sensitive',
+		displayOptions: { show: { operation: [...JOB_OPS, 'embed'] } },
+		description:
+			'Cloud routes (provider cloud) only accept jobs marked Normal. Keep Sensitive for e-mail, customer data or anything private.',
 	},
 	{
 		displayName: 'Texts',
@@ -372,10 +394,11 @@ function metadataFrom(ctx: IExecuteFunctions, i: number, options: IDataObject): 
 	};
 }
 
-/** `kind` dari UI; kosong = payload tidak berubah (kompatibel dengan gateway V2). */
+/** `kind` dan `data_class` dari UI; kosong/sensitive = payload tidak berubah (kompatibel dengan gateway V2). */
 function withKind(ctx: IExecuteFunctions, i: number, job: Job): Job {
 	try {
-		return applyKind(job, ctx.getNodeParameter('kind', i, ''));
+		const routed = applyKind(job, ctx.getNodeParameter('kind', i, ''));
+		return applyDataClass(routed, ctx.getNodeParameter('dataClass', i, 'sensitive'));
 	} catch (error) {
 		throw new NodeOperationError(ctx.getNode(), (error as Error).message, { itemIndex: i });
 	}
