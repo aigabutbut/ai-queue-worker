@@ -140,14 +140,13 @@ def evaluate(snap: Snapshot, st: RuleState, s: SupervisorSettings) -> list[Alert
         st.orphan_since.pop(key)
 
     for bid, b in snap.backends.items():
+        st.backend_fails[bid] = 0 if b.up else st.backend_fails.get(bid, 0) + 1
+        # "Down" baru setelah gagal beruntun (sama dengan alert), supaya 1 kali 503 tidak menulis down ke AI_BACKENDS.
+        up = st.backend_fails[bid] < s.backend_fail_threshold
         prev = st.backend_since.get(bid)
-        if prev is None or prev[0] != b.up:
-            st.backend_since[bid] = (b.up, at)
-        if b.up:
-            st.backend_fails[bid] = 0
-            continue
-        st.backend_fails[bid] = st.backend_fails.get(bid, 0) + 1
-        if st.backend_fails[bid] >= s.backend_fail_threshold:
+        if prev is None or prev[0] != up:
+            st.backend_since[bid] = (up, at)
+        if not up:
             alerts.append(Alert("backend_down", bid, f"backend {bid} down: {b.detail}"))
 
     for stream in snap.streams:

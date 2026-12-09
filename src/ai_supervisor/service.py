@@ -184,6 +184,10 @@ class Supervisor:
             return {"supervisor_id": self.s.supervisor_id, "leader": self.leader, "at": None, "alerts": []}
         snap, alerts = self._last
         live = snap.live_workers()
+        backends = {}
+        for bid, b in snap.backends.items():
+            up, since = self.state.backend_since.get(bid, (b.up, snap.at))  # status setelah ambang gagal beruntun
+            backends[bid] = {"up": up, "since": since, "detail": b.detail}
         routes = []
         if snap.routes is not None:
             for kind, r in snap.routes.routes.items():
@@ -202,9 +206,7 @@ class Supervisor:
             "consumers": [vars(c) for c in snap.consumers],
             "dlq_messages": snap.dlq_messages,
             "slots": [vars(sl) for sl in snap.slots],
-            "backends": {bid: {"up": b.up, "detail": b.detail,
-                               "since": self.state.backend_since.get(bid, (b.up, snap.at))[1]}
-                         for bid, b in snap.backends.items()},
+            "backends": backends,
             "streams": [vars(st) for st in snap.streams],
             "quotas": [vars(q) for q in snap.quotas],
             "errors": snap.errors,

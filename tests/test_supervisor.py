@@ -111,7 +111,9 @@ def test_backend_down_after_consecutive_failures():
     s, st = settings(), RuleState()
     down = {"pc-qwen": BackendStat("pc-qwen", False, "HTTP 503")}
     assert evaluate(snap(NOW, backends=down), st, s) == []
+    assert st.backend_since["pc-qwen"] == (True, NOW), "1 kali gagal belum dianggap down (AI_BACKENDS)"
     alerts = evaluate(snap(NOW + 30, backends=down), st, s)
+    assert st.backend_since["pc-qwen"] == (False, NOW + 30)
     assert rules_of(alerts) == ["backend_down"] and "HTTP 503" in alerts[0].text
     up = {"pc-qwen": BackendStat("pc-qwen", True, "")}
     assert evaluate(snap(NOW + 60, backends=up), st, s) == []
@@ -298,3 +300,17 @@ async def test_nats_source_failure_becomes_error_entry():
                               clock=lambda: NOW)
         snap_ = await src.snapshot()
     assert snap_.errors == ["consumers: TimeoutError"] and snap_.dlq_messages == 0
+
+
+async def test_missing_registry_bucket_stops_start_but_others_are_optional():
+    from nats.js.errors import BucketNotFoundError
+
+    from ai_supervisor.__main__ import _bucket
+
+    class NoBuckets:
+        async def key_value(self, name):
+            raise BucketNotFoundError
+
+    assert await _bucket(NoBuckets(), "AI_LLM_SLOTS") is None
+    with pytest.raises(OSError, match="AI_WORKERS"):
+        await _bucket(NoBuckets(), "AI_WORKERS", required=True)

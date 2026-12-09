@@ -706,14 +706,15 @@ Aturan alert (satu Gatus external endpoint `vm-docker_ai-supervisor`: `success=f
 - User NATS `aiq-supervisor` (`NATS_SUPERVISOR_PASSWORD`): baca-saja, ditambah tulis bucket `AI_SUPERVISOR` /
   `AI_BACKENDS`. Kata sandi kosong di stack NATS → diisi acak saat start (user ada tapi tak terpakai).
 - **Replay DLQ (9-2):** `POST /v1/dlq/replay` (Bearer) dengan body
-  `{"dry_run": true, "job_ids": [...], "reason": "...", "limit": 20, "by": "nama"}` (semua opsional).
+  `{"dry_run": true, "job_ids": [...], "reason": "...", "limit": 20, "by": "nama", "again": false}` (semua opsional).
   - `dry_run` default `true`: hanya menampilkan kandidat + `new_job_id`. Replay nyata butuh
     `SUPERVISOR_ACTIONS_ENABLED=true`.
   - Job dikirim ulang ke subject aslinya dengan **job_id baru** `rp-<n>-<id asli>` (≤128 karakter) dan
     `metadata.replay_of` / `replay_n` / `replay_dlq_seq` / `replayed_by`. Id lama tidak bisa dipakai lagi karena
     worker meng-ack job yang status KV-nya `FAILED`. `n` dicadangkan di KV `AI_SUPERVISOR` (`replay.<id>`).
   - Dilewati (dengan alasan di `skip`): pesan DLQ rusak, payload bukan job / tidak valid, subject bukan rute,
-    job yang sama dua kali dalam satu permintaan. Setiap replay dicatat di log (`by`, id lama/baru).
+    job yang sama dua kali dalam satu permintaan, dan job yang **sudah pernah di-replay** (`sudah_direplay`; pesan
+    DLQ aslinya tetap ada) kecuali `"again": true`. Setiap replay dicatat di log (`by`, id lama/baru).
   - Lepas slot manual sengaja tidak ada: worker sudah mengambil alih slot yang lease-nya habis.
 
 ## Struktur
@@ -747,8 +748,8 @@ src/ai_supervisor/  Supervisor armada (config, sources, rules, service, http, me
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
 | **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
-| **V4** | ✅ selesai (8a lease + event job v3.7; 8b cancel job v3.8 worker / v3.9 agent-runner; 9-1 Supervisor read-only v3.10; 9-2 replay DLQ v3.11; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler ditunda**: jadwal tetap di n8n. |
-| **V5** | 📐 dirancang, **repo terpisah** | Orkestrator alur multi-langkah (mis. Architect → Builder → QA → Security → review manusia) sebagai **service dan repo sendiri** (nama kerja `ai-orchestrator`), bukan bagian repo ini. Repo ini menyediakan kontraknya: subject NATS + JSON job/hasil/DLQ, [event job, cancel, lease (ADR 0001)](docs/adr/0001-control-plane.md), dan user NATS di `docker-compose.nats.yml`. Pelaksana pluggable (worker, agent-runner, n8n, harness agen lain); **berdampingan dengan n8n, tidak menggantikannya**; hanya pola orkestrasi yang sudah teruji (Temporal, Step Functions, Conductor, transactional outbox). |
+| **V4** | ✅ selesai (8a lease + event job v3.7; 8b cancel job v3.8 worker / v3.9 agent-runner; 9-1 Supervisor read-only v3.10; 9-2 replay DLQ v3.11; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler dipindah ke V5** (`ai-orchestrator`); sampai itu ada, jadwal tetap di n8n. |
+| **V5** | 📐 dirancang, **repo terpisah** | Orkestrator alur multi-langkah (mis. Architect → Builder → QA → Security → review manusia) sebagai **service dan repo sendiri** ([`aigabutbut/ai-orchestrator`](https://github.com/aigabutbut/ai-orchestrator)), bukan bagian repo ini. **Scheduler** (cron idempotent + kuota, dulu rencana V4) juga masuk ke sana. Repo ini menyediakan kontraknya: subject NATS + JSON job/hasil/DLQ, [event job, cancel, lease (ADR 0001)](docs/adr/0001-control-plane.md), dan user NATS di `docker-compose.nats.yml`. Pelaksana pluggable (worker, agent-runner, n8n, harness agen lain); **berdampingan dengan n8n, tidak menggantikannya**; hanya pola orkestrasi yang sudah teruji (Temporal, Step Functions, Conductor, transactional outbox). |
 
 Riwayat rilis:
 - `v3.4.0`: `LLM_STREAM` (chat backend lewat SSE, digabung di worker). Wajib untuk combo 9router 0.5.128.

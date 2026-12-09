@@ -41,6 +41,7 @@ class ReplayRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=20, ge=1, le=100)
     by: str = Field(default="api", pattern=CLIENT_NAME_PATTERN)  # audit: siapa yang meminta
+    again: bool = False  # True = replay juga job yang sudah pernah di-replay
 
 
 def replay_job_id(base: str, n: int) -> str:
@@ -109,8 +110,11 @@ class Actions:
         if base in seen:
             return {**item, "skip": "duplikat"}
         seen.add(base)
+        n_now = await self._current_n(base)
+        if n_now and not req.again:
+            return {**item, "skip": f"sudah_direplay ({replay_job_id(base, n_now)}); kirim again=true untuk ulang"}
         if req.dry_run:
-            return {**item, "new_job_id": replay_job_id(base, await self._current_n(base) + 1)}
+            return {**item, "new_job_id": replay_job_id(base, n_now + 1)}
         n = await self._reserve_n(base, req.by)
         new_id = replay_job_id(base, n)
         body = {**payload, "job_id": new_id,

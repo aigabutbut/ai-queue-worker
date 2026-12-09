@@ -96,12 +96,16 @@ async def test_real_replay_publishes_new_id_with_replay_of():
 async def test_counter_increments_and_replay_of_replay_keeps_base():
     acts, _, _ = make({5: letter("job-a")})
     await acts.replay(ReplayRequest(dry_run=False))
-    assert (await acts.replay(ReplayRequest(dry_run=False)))["items"][0]["new_job_id"] == "rp-2-job-a"
+    # Pesan DLQ asli tetap ada: tanpa again, replay kedua dilewati (dry-run maupun nyata).
+    for dry in (True, False):
+        again = (await acts.replay(ReplayRequest(dry_run=dry)))["items"][0]
+        assert again["skip"].startswith("sudah_direplay (rp-1-job-a)") and again["new_job_id"] is None
+    assert (await acts.replay(ReplayRequest(dry_run=False, again=True)))["items"][0]["new_job_id"] == "rp-2-job-a"
     # Replay yang gagal lagi masuk DLQ dengan id rp-2-...; replay berikutnya tetap berbasis job asli.
     acts2, js2, state2 = make({8: letter("rp-2-job-a", payload={"job_id": "rp-2-job-a", "prompt": "halo",
                                                                  "metadata": {"replay_of": "job-a"}})})
     await state2.put("replay.job-a", json.dumps({"n": 2}).encode())
-    assert (await acts2.replay(ReplayRequest(dry_run=False)))["items"][0]["new_job_id"] == "rp-3-job-a"
+    assert (await acts2.replay(ReplayRequest(dry_run=False, again=True)))["items"][0]["new_job_id"] == "rp-3-job-a"
     assert js2.published[0][1]["metadata"]["replay_of"] == "job-a"
 
 

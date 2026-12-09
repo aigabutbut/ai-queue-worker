@@ -29,10 +29,13 @@ from .sources import NatsFleetSource
 log = logging.getLogger("ai_supervisor")
 
 
-async def _bucket(js: Any, name: str, *, create: bool = False) -> Any:
+async def _bucket(js: Any, name: str, *, create: bool = False, required: bool = False) -> Any:
     try:
         return await js.key_value(name)
     except BucketNotFoundError:
+        if required:
+            # Tanpa registry semua rute tampak tanpa worker; keluar agar Docker mencoba lagi setelah worker membuatnya.
+            raise OSError(f"bucket {name} belum ada (worker belum pernah start?)") from None
         if not create:
             log.warning("bucket belum ada, bagian ini dilewati", extra={"bucket": name})
             return None
@@ -57,7 +60,7 @@ async def serve(s: SupervisorSettings) -> int:
     try:
         lease_kv = await _bucket(js, s.supervisor_bucket, create=True)
         backends_kv = await _bucket(js, s.backends_bucket, create=True) if s.write_backends else None
-        source = NatsFleetSource(s, js, registry_kv=await _bucket(js, s.nats_registry_bucket),
+        source = NatsFleetSource(s, js, registry_kv=await _bucket(js, s.nats_registry_bucket, required=True),
                                  slots_kv=await _bucket(js, s.nats_slots_bucket),
                                  quota_kv=await _bucket(js, s.nats_quota_bucket), http=http)
         gatus = GatusPush(s, http) if s.gatus_url else None
