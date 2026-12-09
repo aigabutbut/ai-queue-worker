@@ -98,6 +98,13 @@ jobs:
           # Paket ter-install dan berjalan sebagai user non-root.
           test "$(docker run --rm --entrypoint id ai-queue-worker:ci -u)" = "10001"
           docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_worker, ai_worker.gateway, nats, httpx, aiohttp; print(ai_worker.__version__)"
+          docker run --rm --entrypoint python ai-queue-worker:ci -c "import ai_supervisor.__main__"
+          # Supervisor tanpa SUPERVISOR_API_KEY menolak start (kode 2, ADR 0001 §6).
+          set +e
+          docker run --rm --entrypoint python ai-queue-worker:ci -m ai_supervisor
+          rc=$?
+          set -e
+          test "$rc" -eq 2
           # Konfigurasi tidak valid harus keluar dengan kode 2.
           set +e
           docker run --rm -e MAX_PROCESSING_ATTEMPTS=5 -e NATS_MAX_DELIVER=5 -e METRICS_PORT=0 ai-queue-worker:ci
@@ -169,6 +176,10 @@ jobs:
             = "worker-heavy=aiq-worker:w worker-route=aiq-worker:w gateway-heavy=aiq-gateway:-"
           test "$(NATS_RUNNER_PASSWORD=r docker compose -f deploy/agent-runner/docker-compose.yml config --format json | login runner gateway)" \
             = "runner=agent-runner:r gateway=agent-gateway:-"
+          # Supervisor (V4 Langkah 9): user baca-saja sendiri.
+          test "$(IMAGE_TAG=ci NATS_SUPERVISOR_PASSWORD=s docker compose -f deploy/portainer-supervisor.yml config --format json | login supervisor)" \
+            = "supervisor=aiq-supervisor:s"
+          test "$(both | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["nats"]["environment"]["NATS_SUPERVISOR_PASSWORD"] or "-")')" = "-"
 
   n8n-node:
     name: n8n community node

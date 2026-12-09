@@ -459,6 +459,7 @@ pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 1
 | `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, `jobs.ai.cloud.>` (hand-off eskalasi), API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` / `AI_CLOUD_QUOTA` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
 | `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE`, baca KV `AI_CLOUD_QUOTA` | `jobs.ai.completed`, `jobs.ai.dlq`, tulis KV kuota, hapus/purge |
 | `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE`, dengar `ai.control.cancel` | `jobs.ai.>`, KV milik worker, hapus/purge |
+| `aiq-supervisor` | `NATS_SUPERVISOR_PASSWORD` (opsional) | Supervisor (V4 Langkah 9) | baca registry/consumer/DLQ/slot/kuota/stream; tulis KV `AI_SUPERVISOR`, `AI_BACKENDS` | publish job/hasil, KV milik worker, sinyal cancel |
 | `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE`, sinyal `ai.control.cancel` | hasil/DLQ, `jobs.ai.>` |
 
 Klien membaca `NATS_USER` + `NATS_PASSWORD` (atau `NATS_TOKEN`); user + password hanya dikirim bila password
@@ -669,6 +670,43 @@ tanpa prompt/hasil: `event_id` (`<job_id>:<kind>:<status>:<attempt>`, juga `Nats
 | `EVENTS_CREATE_STREAM` | `false` | buat stream event saat start bila belum ada (butuh izin buat stream) |
 | `EVENTS_STREAM` | `AI_EVENTS` | nama stream event |
 
+## Supervisor armada (V4 Langkah 9-1)
+
+`python -m ai_supervisor` (image yang sama; stack [deploy/portainer-supervisor.yml](deploy/portainer-supervisor.yml))
+mengamati armada setiap `SUPERVISOR_INTERVAL` detik dan **tidak mengubah apa pun** milik worker. Satu instance
+menjadi leader lewat lease KV `AI_SUPERVISOR` (ADR 0001 §1); instance lain menunggu.
+
+| Dibaca | Dari |
+|---|---|
+| instance hidup & rute yang dilayani | KV `AI_WORKERS` (key didaftar lewat `STREAM.INFO` + filter subject, tanpa consumer) |
+| antrean per rute (`num_pending`, `num_ack_pending`, `num_redelivered`) | daftar consumer stream `AI_JOBS` |
+| jumlah DLQ | subject `jobs.ai.dlq` di stream `AI_JOBS` |
+| slot GPU | KV `AI_LLM_SLOTS` |
+| kuota cloud hari ini | KV `AI_CLOUD_QUOTA` |
+| isi stream | `AI_EVENTS`, `AI_JOBS` |
+| backend | `GET <url><health_path>` dari `BACKENDS_JSON` (hanya `/health` publik; tanpa API key) |
+
+Aturan alert (satu Gatus external endpoint `vm-docker_ai-supervisor`: `success=false` + daftar alert):
+
+| Aturan | Menyala bila |
+|---|---|
+| `route_no_instance` | rute di `ROUTES_JSON` tanpa worker hidup |
+| `backlog` | `num_pending` consumer > `BACKLOG_THRESHOLD` selama ≥ `BACKLOG_MINUTES` |
+| `dlq_growth` | DLQ bertambah (alert bertahan `DLQ_ALERT_MINUTES`) |
+| `orphan_slot` | slot masih ber-lease tapi pemegangnya tidak ada di registry selama ≥ `ORPHAN_SLOT_SECONDS` |
+| `backend_down` | `/health` gagal `BACKEND_FAIL_THRESHOLD`× berturut-turut |
+| `stream_fill` | stream ≥ `STREAM_FILL_RATIO` dari batasnya (event lama akan dibuang) |
+| `cloud_quota` | kuota cloud hari ini ≥ `QUOTA_ALERT_RATIO` |
+| `source_error` | salah satu sumber di atas gagal dibaca (bukan dianggap nol) |
+
+- `GET /v1/fleet` (Bearer `SUPERVISOR_API_KEY`, wajib diisi atau service menolak start) memuat semua data di atas
+  + alert aktif; `GET /healthz` tanpa auth. Metrics `ai_supervisor_*` di `METRICS_PORT` (9120).
+- `WRITE_BACKENDS=true`: status backend ditulis ke KV `AI_BACKENDS` (`{up, since, checked_at, detail}` per
+  `backend_id`), untuk eskalasi saat lokal mati (rencana 13.6). Default mati.
+- User NATS `aiq-supervisor` (`NATS_SUPERVISOR_PASSWORD`): baca-saja, ditambah tulis bucket `AI_SUPERVISOR` /
+  `AI_BACKENDS`. Kata sandi kosong di stack NATS → diisi acak saat start (user ada tapi tak terpakai).
+- Aksi (replay DLQ, lepas slot) menyusul di 9-2, hanya lewat API eksplisit.
+
 ## Struktur
 
 ```
@@ -690,6 +728,7 @@ src/ai_worker/
   metrics.py     Prometheus
   log.py         JSON logging + konteks per task
   natsauth.py    opsi login NATS (dipakai juga agent-runner)
+src/ai_supervisor/  Supervisor armada (config, sources, rules, service, http, metrics)
 ```
 
 ## Roadmap
@@ -699,7 +738,7 @@ src/ai_worker/
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
 | **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
-| **V4** | 🚧 dikerjakan (8a lease + event job v3.7; 8b cancel job v3.8 worker / v3.9 agent-runner; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
+| **V4** | 🚧 dikerjakan (8a lease + event job v3.7; 8b cancel job v3.8 worker / v3.9 agent-runner; 9-1 Supervisor read-only v3.10; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Lapisan orkestrasi terpisah di atas NATS (Agent Lifecycle Controller): alur multi-langkah (Architect → Builder → QA → Security → review manusia) dengan pelaksana pluggable (worker, agent-runner, n8n, harness agen lain). **Berdampingan dengan n8n, tidak menggantikannya.** Hanya pola orkestrasi yang sudah teruji (Temporal/Conductor/Argo). |
 
 Riwayat rilis:
