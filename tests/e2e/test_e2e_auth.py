@@ -242,6 +242,7 @@ async def test_cloud_quota_and_escalation_with_own_users(stack: AuthStack, servi
 
 async def test_cancel_inflight_job_with_own_users(stack: AuthStack, services) -> None:
     """V4 8b: DELETE saat inference lambat → `cancelled` cepat (sinyal), tanpa DLQ/redelivery/pelanggaran izin."""
+    before = len(stack.violations())  # tes sebelumnya sengaja memicu pelanggaran (log kumulatif)
     status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs",
                                            {"job_id": "auth-cancel-1", "prompt": "SLOW:15"})
     assert status == 202, body
@@ -266,7 +267,7 @@ async def test_cancel_inflight_job_with_own_users(stack: AuthStack, services) ->
     assert body["status"] == "cancelled" and body["result"] is None, body
     status, body = await asyncio.to_thread(stack.gateway, "DELETE", "/v1/jobs/auth-chat-1")
     assert status == 409 and body["status"] == "completed", body
-    assert stack.violations() == [], "\n".join(stack.violations())
+    assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
 
 
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
