@@ -5,6 +5,7 @@ Dipakai untuk dua hal saja:
 * observabilitas (siapa jalan, subject/durable apa, berapa job in-flight), nanti dibaca Supervisor.
 
 Registry TIDAK dipakai untuk memutuskan takeover job: itu cukup lewat lease + pagar CAS job (`processor.py`).
+Lease catatan memakai helper bersama `ai_common.lease.KvLease` (Langkah 8a, ADR 0001).
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Protocol
 
-from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 from pydantic import BaseModel, Field, ValidationError
+
+from ai_common.lease import KvLease, LeaseConflict
 
 from . import __version__
 from .config import Settings
@@ -52,70 +54,61 @@ class WorkerRecord(BaseModel):
 class InstanceRegistry:
     def __init__(self, kv: RegistryKV, settings: Settings, *, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
-        self._kv = kv
         self._s = settings
         self._clock = clock
-        self._sleep = sleep
         self.nonce = secrets.token_hex(8)
         self._started_at = utcnow()
-        self._revision: int | None = None
-        self.lost = False  # True = catatan kita diambil alih instance lain; berhenti memperbarui
+        self._inflight = 0
+        self._lease = KvLease(kv, settings.worker_id, ttl=settings.registry_lease_seconds,
+                              make_value=self._record, read_expiry=self._expiry, clock=clock, sleep=sleep)
 
     @property
     def key(self) -> str:
         return self._s.worker_id
 
-    def _record(self, inflight: int) -> bytes:
+    @property
+    def lost(self) -> bool:
+        """True = catatan kita diambil alih instance lain; berhenti memperbarui."""
+        return self._lease.lost
+
+    def _record(self, lease_until: float) -> bytes:
         return WorkerRecord(
             worker_id=self._s.worker_id, instance_nonce=self.nonce, version=__version__,
             subject=self._s.nats_subject, durable=self._s.nats_durable, concurrency=self._s.worker_concurrency,
             backend_id=self._s.backend_id if self._s.slot_pool_enabled else None,
-            inflight=inflight, started_at=self._started_at,
-            lease_until=self._clock() + self._s.registry_lease_seconds,
+            inflight=self._inflight, started_at=self._started_at, lease_until=lease_until,
         ).model_dump_json().encode()
 
-    async def register(self) -> None:
-        """Daftarkan instance ini. StartupError jika WORKER_ID yang sama dipakai instance lain yang hidup."""
+    @staticmethod
+    def _expiry(raw: bytes) -> float | None:
         try:
-            self._revision = await self._kv.create(self.key, self._record(0))
-            return
-        except KeyWrongLastSequenceError:
-            pass  # key sudah ada
+            return WorkerRecord.model_validate_json(raw).lease_until
+        except ValidationError:
+            return None  # format asing/lama: anggap basi
 
-        entry = await self._kv.get(self.key)
-        if self._lease_active(entry.value):
-            # Bisa instance yang crash (hostname sama, catatan basi) atau duplikat yang hidup:
-            # tunggu satu periode, lalu lihat apakah ada yang memperbaruinya.
-            await self._sleep(self._s.registry_interval)
-            again = await self._kv.get(self.key)
-            if again.revision != entry.revision:
+    async def register(self) -> None:
+        """Daftarkan instance ini. StartupError jika WORKER_ID yang sama dipakai instance lain yang hidup.
+
+        Catatan yang masih hidup bisa milik instance yang crash (hostname sama, catatan basi) atau duplikat yang
+        hidup: tunggu satu periode (`settle`), lalu ambil alih hanya bila tidak ada yang memperbaruinya."""
+        self._inflight = 0
+        try:
+            outcome = await self._lease.acquire(settle=self._s.registry_interval)
+        except LeaseConflict as exc:
+            if exc.reason == "live":
                 raise StartupError(
                     f"WORKER_ID {self.key!r} dipakai instance lain yang masih hidup; beri setiap instance "
-                    "WORKER_ID unik")
-            entry = again
-        try:
-            self._revision = await self._kv.update(self.key, self._record(0), last=entry.revision)
-        except KeyWrongLastSequenceError as exc:
+                    "WORKER_ID unik") from None
             raise StartupError(f"WORKER_ID {self.key!r} dipakai instance lain (registry berubah saat start)") \
                 from exc
-        log.info("catatan registry lama diambil alih (restart setelah crash?)", extra={"key": self.key})
-
-    def _lease_active(self, raw: bytes | None) -> bool:
-        if not raw:
-            return False
-        try:
-            rec = WorkerRecord.model_validate_json(raw)
-        except ValidationError:
-            return False  # format asing/lama: anggap basi
-        return rec.lease_until > self._clock()
+        if outcome == "taken_over":
+            log.info("catatan registry lama diambil alih (restart setelah crash?)", extra={"key": self.key})
 
     async def refresh(self, inflight: int) -> None:
-        if self.lost or self._revision is None:
+        self._inflight = inflight
+        if self._lease.lost or self._lease.revision is None:
             return
-        try:
-            self._revision = await self._kv.update(self.key, self._record(inflight), last=self._revision)
-        except KeyWrongLastSequenceError:
-            self.lost = True
+        if not await self._lease.renew():
             log.error("catatan registry WORKER_ID ini diambil alih instance lain; berhenti memperbarui",
                       extra={"key": self.key})
 
@@ -131,12 +124,7 @@ class InstanceRegistry:
                 log.warning("gagal memperbarui registry", extra={"error": repr(exc)})
 
     async def deregister(self) -> None:
-        if self.lost or self._revision is None:
-            return
         try:
-            await self._kv.delete(self.key, last=self._revision)
-        except (KeyWrongLastSequenceError, KeyNotFoundError):
-            pass  # sudah diambil alih / sudah hilang
+            await self._lease.release()
         except Exception as exc:
             log.warning("gagal menghapus catatan registry; kedaluwarsa sendiri", extra={"error": repr(exc)})
-        self._revision = None

@@ -1,0 +1,115 @@
+# ADR 0001 — Control plane V4: lease, event job, cancel, registry, retensi, auth HTTP
+
+- **Status:** diterima (Langkah 8a). Bagian cancel = kontrak untuk Langkah 8b; auth HTTP = kontrak untuk Langkah 9/10.
+- **Tanggal:** 2026-12-10
+- **Rencana:** `plans/ai-queue-worker-v2-v4.md` (V4), `plans/ai-queue-worker-langkah13-hybrid-r4.md` §9.
+
+## Konteks
+
+V2–V3 membuat worker antrean yang aman dijalankan banyak instance (lease + pagar CAS job, registry, slot pool,
+rute, kebijakan data, kuota cloud, hand-off eskalasi). V4 menambah service di luar worker (Supervisor,
+Scheduler) dan V5 nanti lapisan orkestrasi terpisah (ALC) yang **berdampingan dengan n8n, bukan menggantikannya**.
+Service-service itu butuh tiga hal dari worker: cara bersama memegang lease, aliran event job yang bisa diamati,
+dan cara membatalkan job.
+
+**Prinsip (keputusan pemilik):** pakai pola yang sudah ada dan teruji di sistem matang; jangan bereksperimen.
+Setiap keputusan di bawah menyebut rujukannya. Pola tanpa rujukan tidak dipakai.
+
+## Keputusan
+
+### 1. Lease bersama: `ai_common.lease.KvLease`
+
+- **Rujukan:** Kubernetes `coordination.k8s.io/Lease` + client-go `leaderelection` (pemegang + batas waktu, tulis
+  dengan `resourceVersion`, kandidat menunggu satu periode lalu mengambil alih hanya bila catatan tidak berubah);
+  etcd/Consul lock (hanya pemegang revisi terakhir yang boleh renew/release).
+- Operasi: `acquire(settle=None)` (create → kalau ada: hidup → konflik atau tunggu `settle` sekali; kedaluwarsa /
+  tak terbaca → `update(last=rev)`), `renew()` (`update(last=rev)`; gagal → `lost`, tidak menulis lagi),
+  `release()` (`delete(last=rev)`; sudah diambil alih/hilang = diam).
+- Nilai lease ditentukan pemanggil (`make_value(lease_until)`, `read_expiry(raw)`), helper tidak tahu skemanya.
+- **Dipakai:** registry instance `AI_WORKERS` (refactor 8a, perilaku sama; tes registry lama lulus tanpa diubah),
+  lalu Supervisor (leader tunggal), Scheduler (leader `AI_SCHEDULER_LEADER`), ALC.
+- **Sengaja TIDAK dipakai** (beda dengan rencana awal yang menyebut "refactor semua"):
+  - *Pagar status job* (`ai_worker.processor` + `state.py`): yang dipagari adalah status job (`queued → processing
+    → completed/failed`, hand-off, nanti `cancelled`), bukan sekadar kepemilikan. Lease job hanyalah satu field di
+    `JobState`; memaksanya ke helper generik menambah risiko di jalur produksi tanpa manfaat bagi V4.
+  - *Slot GPU* (`ai_worker.slots`): nilai `{}` = slot kosong (tidak pernah delete), petunjuk antre `.want`, dan
+    banyak key per backend. Sama: semantik khusus, sudah teruji di produksi.
+  Keduanya tetap memakai pola yang sama (CAS `last=rev`, nonce pemegang); helper hanya untuk lease "satu key, satu
+  pemegang".
+
+### 2. Event job: `ai.events.job.<status>`
+
+- **Rujukan:** CloudEvents (envelope kecil: id/type/time/subject, data minimal), Temporal/Argo event history
+  (riwayat transisi yang bisa diputar ulang), transactional outbox (status ditulis dulu, event menyusul).
+- Status: `started`, `completed`, `failed`, `retry`, `escalated` (hand-off ke rute cloud, Langkah 13.4).
+- Payload kecil, tanpa isi prompt/hasil:
+  `{event_id, job_id, status, kind, worker_id, backend_id, attempt, ts, duration_ms?, reason?, model?,
+  escalated_from?, to_kind?}`. `event_id` deterministik `<job_id>:<status>:<attempt>` sehingga konsumen bisa
+  dedup (header `Nats-Msg-Id` sama).
+- Stream baru `AI_EVENTS` (`ai.events.>`): `max_age` 7 hari, `max_bytes` 1 GB, `discard=old` (event tertua hilang
+  diam-diam saat penuh → Supervisor memberi alert di 80 %). Dibuat oleh skrip, atau saat start bila
+  `EVENTS_CREATE_STREAM=true`.
+- **Best-effort:** gagal publish event tidak boleh menggagalkan atau menunda ack job; cukup log + metrik.
+  Event BUKAN sumber kebenaran: sumber kebenaran tetap KV `AI_JOB_STATE`. Konsumen yang butuh kepastian membaca KV.
+- Default `EVENTS_ENABLED=false` (tanpa fitur = perilaku V3 persis).
+- Job duplikat yang dijawab dari hasil lama (`_replay_completed`) **tidak** menerbitkan `completed` lagi.
+- `ai_worker` dan `agent_runner` sama-sama menerbitkan event.
+- **ACL NATS (aturan D11):** user `aiq-worker` dan `agent-runner` mendapat izin publish `ai.events.job.>` saja;
+  pembaca event (Supervisor/ALC) memakai user sendiri dengan izin subscribe/consumer `AI_EVENTS`.
+
+### 3. Registry `AI_WORKERS`
+
+- Catatan instance ditambah `routes` (kind yang dilayani), `inflight_jobs` (daftar job_id, dibatasi), `slots_held`
+  (jumlah slot GPU yang sedang dipegang). Field baru opsional: pembaca lama mengabaikannya.
+- Registry tetap hanya untuk keunikan `WORKER_ID` dan observabilitas; takeover job tetap diputuskan pagar CAS job.
+
+### 4. Retensi
+
+| Data | Batas |
+|---|---|
+| Stream `AI_JOBS` (job + `jobs.ai.completed`) | seperti sekarang |
+| DLQ `jobs.ai.dlq`, `jobs.agent.dlq` | umur 30 hari |
+| KV `AI_JOB_STATE` | TTL 7 hari (sudah ada) |
+| KV `AI_WORKERS` | TTL 1 hari |
+| Stream `AI_EVENTS` | 7 hari / 1 GB, `discard=old` |
+
+### 5. Cancel (kontrak untuk Langkah 8b)
+
+- **Rujukan:** Kubernetes graceful termination / Temporal `RequestCancelWorkflowExecution` (permintaan cancel
+  dicatat di state yang tahan banting dulu; sinyal hanya mempercepat), pola "cancellation token".
+- Sumber kebenaran = KV: pembatal menulis `cancel_requested` ke `JobState` dengan CAS **lebih dulu**, lalu publish
+  `ai.control.cancel {job_id, reason}` (core NATS, boleh hilang). Worker memeriksa ulang di setiap renew lease job.
+- `JobStatus.CANCELLED` baru; **rollout pembaca dulu** (semua worker/gateway bisa membaca `cancelled` sebelum ada
+  penulisnya).
+- Cancel in-flight: tulis `CANCELLED` dengan CAS lalu `term` tanpa nak. **Pengecualian disengaja** dari "DLQ sebelum
+  term": job yang dibatalkan tidak masuk DLQ.
+- Slot GPU dilepas setelah backend terbukti berhenti (`GET /slots` tidak memproses request itu) atau
+  `CANCEL_SLOT_GRACE` (30 dtk). Backend cloud (9router): cancel = tutup HTTP; bila upstream tidak berhenti, kuota
+  tetap terpakai (dicatat, diterima).
+- Job yang sudah di-hand-off: status KV menentukan; worker cloud yang memegang lease yang membatalkan.
+- Cancel job `completed`/`failed` = no-op (`DELETE /v1/jobs/{id}` → 409).
+
+### 6. Auth HTTP service V4 (kontrak untuk Langkah 9/10)
+
+- **Rujukan:** RFC 6750 (Bearer token), OWASP (perbandingan secret constant-time, log audit untuk aksi tulis).
+- Header `Authorization: Bearer <key>`, key per service (file secret / env), dibandingkan dengan
+  `hmac.compare_digest`. Endpoint baca boleh tanpa key hanya bila dinyatakan eksplisit.
+- Setiap aksi tulis dicatat (klien, aksi, target, waktu) di log terstruktur.
+- Service yang punya endpoint tulis **menolak start** bila key tidak diisi.
+- Diimplementasikan bersama service pertama yang membutuhkannya (Supervisor, Langkah 9), bukan di 8a.
+
+### 7. Backend cloud dan batas sistem (dari rencana hybrid r4)
+
+- 9router adalah satu backend cloud di belakang rute `cloud-analysis`; worker cloud hanya bicara ke 9router.
+- **D2:** model lokal tidak pernah ada di combo 9router; pilihan lokal ↔ cloud hanya di antrean (tabel rute +
+  eskalasi). Salinan hand-off tidak membawa `model` lokal (v3.6.1).
+- **D3:** semua automation lewat antrean; tidak ada n8n/agent yang memanggil 9router langsung, supaya job terlihat
+  oleh event (8a), cancel (8b), Supervisor (9), dan ALC (V5).
+
+## Konsekuensi
+
+- 8a dipecah dua PR: (1) helper lease + refactor registry + ADR ini, tanpa perubahan perilaku; (2) event job,
+  stream `AI_EVENTS`, field registry, ACL, retensi.
+- Service V4/V5 tidak menulis ulang logika lease; mereka memakai `KvLease`.
+- Event bersifat at-most-once dari sisi publish (best-effort) dan at-least-once dari sisi konsumsi JetStream;
+  konsumen wajib idempoten (dedup `event_id`) dan memakai KV untuk keputusan yang harus benar.
