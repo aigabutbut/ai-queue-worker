@@ -121,6 +121,8 @@ configs:
                   "jobs.ai.completed", "jobs.ai.dlq", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES", "$$JS.FC.>",
                   # Hand-off eskalasi (13.4): hanya ke rute cloud; rute lokal tetap tertutup (D11).
                   "jobs.ai.cloud.>",
+                  # Event job (V4 8a-2, ADR 0001 §2): publish saja; stream AI_EVENTS dibuat admin.
+                  "ai.events.job.>", "$$JS.API.STREAM.INFO.AI_EVENTS",
                   "$$JS.API.STREAM.*.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
                   "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
                   "$$JS.API.CONSUMER.*.AI_JOBS", "$$JS.API.CONSUMER.*.AI_JOBS.>",
@@ -166,6 +168,7 @@ configs:
               publish: {
                 allow: [
                   "jobs.agent.completed", "jobs.agent.dlq", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES", "$$JS.FC.>",
+                  "ai.events.job.>", "$$JS.API.STREAM.INFO.AI_EVENTS",
                   "$$JS.API.STREAM.*.AGENT_JOBS", "$$JS.API.STREAM.MSG.GET.AGENT_JOBS",
                   "$$JS.API.CONSUMER.*.AGENT_JOBS", "$$JS.API.CONSUMER.*.AGENT_JOBS.>",
                   "$$JS.API.CONSUMER.MSG.NEXT.AGENT_JOBS.>", "$$JS.API.CONSUMER.DURABLE.CREATE.AGENT_JOBS.>",

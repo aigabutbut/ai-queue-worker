@@ -632,6 +632,29 @@ external-endpoints:
   pesan pemulihan. Cooldown per jenis alert (`ALERT_COOLDOWN_SECONDS`). Kegagalan kirim hanya di-log.
 - Docker HEALTHCHECK: fetch loop menyentuh `/tmp/worker.alive`; unhealthy jika > 60 detik.
 
+### Event job (V4, [ADR 0001](docs/adr/0001-control-plane.md) §2)
+
+Dengan `EVENTS_ENABLED=true`, worker dan agent-runner menerbitkan event kecil ke `ai.events.job.<status>`
+(`started`, `completed`, `failed`, `retry`, `escalated`) untuk pengamat (Supervisor, dashboard, ALC). Isinya
+tanpa prompt/hasil: `event_id` (`<job_id>:<status>:<attempt>`, juga `Nats-Msg-Id`), `job_id`, `status`,
+`source`, `worker_id`, `attempt`, `ts`, dan bila ada `kind`, `backend_id`, `duration_ms`, `reason`, `model`,
+`escalated_from`, `to_kind`.
+
+- **Best-effort:** gagal terbit hanya di-log + `ai_events_publish_failed_total{status}`; job tidak terpengaruh.
+  Sumber kebenaran status tetap KV `AI_JOB_STATE`. Job duplikat yang dijawab dari hasil lama tidak menerbitkan
+  event lagi.
+- Stream `AI_EVENTS` (`ai.events.>`, 7 hari / 1 GB, `discard=old`) dibuat admin:
+  `NATS_USER=aiq-admin NATS_PASSWORD=... python scripts/ensure_events_stream.py --url nats://HOST:4222`
+  (atau `EVENTS_CREATE_STREAM=true` di dev tanpa login). Tanpa stream, publish gagal dan hanya terhitung di metrik.
+- ACL: `aiq-worker` dan `agent-runner` hanya boleh publish `ai.events.job.>`.
+- Registry `AI_WORKERS` kini juga mencatat `routes`, `inflight_jobs` (maks. 20 `job_id`), dan `slots_held`.
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `EVENTS_ENABLED` | `false` | `true` = terbitkan event job (worker & agent-runner) |
+| `EVENTS_CREATE_STREAM` | `false` | buat stream event saat start bila belum ada (butuh izin buat stream) |
+| `EVENTS_STREAM` | `AI_EVENTS` | nama stream event |
+
 ## Struktur
 
 ```
@@ -662,7 +685,7 @@ src/ai_worker/
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
 | **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
-| **V4** | 🚧 dikerjakan (8a, [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
+| **V4** | 🚧 dikerjakan (8a: lease + event job, [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Lapisan orkestrasi terpisah di atas NATS (Agent Lifecycle Controller): alur multi-langkah (Architect → Builder → QA → Security → review manusia) dengan pelaksana pluggable (worker, agent-runner, n8n, harness agen lain). **Berdampingan dengan n8n, tidak menggantikannya.** Hanya pola orkestrasi yang sudah teruji (Temporal/Conductor/Argo). |
 
 Riwayat rilis:

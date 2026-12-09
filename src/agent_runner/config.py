@@ -41,6 +41,10 @@ class RunnerSettings(BaseSettings):
     nats_connect_timeout: float = Field(default=60.0, gt=0)
     nats_publish_timeout: float = Field(default=5.0, gt=0)
     nats_nak_delay: float = Field(default=30.0, ge=0)
+    # Event job `ai.events.job.<status>` (V4 8a-2, ADR 0001 §2). Mati = perilaku V3. Best-effort.
+    events_enabled: bool = False
+    events_create_stream: bool = False  # buat stream AI_EVENTS saat start bila belum ada
+    events_stream: str = "AI_EVENTS"
 
     # --- eksekusi ------------------------------------------------------------------------
     max_attempts: int = Field(default=2, ge=1)  # percobaan untuk kegagalan INFRA (bukan test merah)

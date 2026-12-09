@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     # Registry instance (keunikan WORKER_ID + observabilitas). Lease = 3 × interval.
     nats_registry_bucket: str = "AI_WORKERS"
     registry_interval: float = Field(default=15.0, ge=0.5, le=300)
+    # Event job `ai.events.job.<status>` (V4 8a-2, ADR 0001 §2). Mati = perilaku V3. Best-effort.
+    events_enabled: bool = False
+    events_create_stream: bool = False  # buat stream AI_EVENTS saat start bila belum ada
+    events_stream: str = "AI_EVENTS"
     # Slot pool: kapasitas backend LLM dibagi lintas instance lewat KV (mati = perilaku v1).
     slot_pool_enabled: bool = False
     backend_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
