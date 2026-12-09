@@ -119,6 +119,8 @@ configs:
               publish: {
                 allow: [
                   "jobs.ai.completed", "jobs.ai.dlq", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES", "$$JS.FC.>",
+                  # Hand-off eskalasi (13.4): hanya ke rute cloud; rute lokal tetap tertutup (D11).
+                  "jobs.ai.cloud.>",
                   "$$JS.API.STREAM.*.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
                   "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
                   "$$JS.API.CONSUMER.*.AI_JOBS", "$$JS.API.CONSUMER.*.AI_JOBS.>",

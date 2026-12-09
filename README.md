@@ -332,6 +332,19 @@ mati). Sampai itu, field ini hanya divalidasi dan ditampilkan di `GET /v1/routes
   (job sensitif tidak pernah dieskalasi). `escalated_from`, `escalate_reason` (`local_timeout` | `local_length` |
   `local_down`) dan `local_attempts` hanya ditulis worker saat hand-off; gateway menolaknya dari klien (400). Hasil,
   DLQ dan status KV membawa field yang sama (`null` di job biasa); status KV juga `escalated_to`.
+- **Hand-off (13.4):** worker rute lokal ber-`escalate` mengoper job ber-`routing.escalate_on_fail` bila
+  (a) `timeout`: inference lokal melewati `after_s` → dibatalkan (koneksi ditutup, butuh `LLM_CANCEL_VERIFIED`), atau
+  (b) `length`: isi kosong + `finish_reason=length` (dulu langsung DLQ). Isi yang ada + `length` tetap selesai lokal;
+  llama.cpp down **bukan** alasan eskalasi (ditunda seperti biasa). Urutan: reservasi kuota rute tujuan → CAS status
+  KV ke `queued` (`worker_id="handoff"`, `attempts` direset, `escalated_*` + `local_attempts` terisi; heartbeat
+  berhenti menulis) → publish salinan job (`kind` = rute cloud, `escalate_on_fail=false`, `Nats-Msg-Id:
+  handoff-<job_id>`) → ack. Kuota habis / KV kuota mati → tidak dioper, job lanjut perilaku lama (retry lokal / DLQ).
+  Publish gagal → pesan asli di-nak dan job bisa selesai lokal; CAS klaim menjamin satu `completed`. Worker cloud
+  mengklaim dengan jatah attempt penuh; status akhir & hasil membawa `escalated_from` / `escalate_reason` /
+  `local_attempts`. POST ulang job yang sudah dioper diteruskan gateway ke subject rute cloud. Metrik
+  `ai_worker_escalated_total{from_kind,to_kind,reason}`, `ai_worker_escalation_skipped_total{reason}`. Event
+  `escalated` menyusul bersama V4 8a. Worker tanpa `WORKER_ROUTE` yang melayani rute lewat `NATS_SUBJECT` kini juga
+  divalidasi aturan `escalate` saat start.
 - **Node n8n 0.3.1:** opsi **Escalate on Fail** (muncul bila Data Class = Normal, hanya operasi chat).
 - **Urutan rollout:** (1) semua gateway & worker ke image baru dengan `ROUTES_JSON` lama, (2) baru isi `escalate` /
   `cloud_quota` (versi lama gagal start karena field tak dikenal), (3) baru produsen mengirim `routing` (worker lama
@@ -443,7 +456,7 @@ pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 1
 | User | Env kata sandi (stack NATS) | Dipakai oleh | Boleh publish | Tidak boleh |
 |---|---|---|---|---|
 | `aiq-admin` | `NATS_ADMIN_PASSWORD` | skrip operasional (`drain_v2_to_v1.py`, `resilience_homelab.py`, `publish_job.py`) | semua | — |
-| `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` / `AI_CLOUD_QUOTA` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
+| `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, `jobs.ai.cloud.>` (hand-off eskalasi), API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` / `AI_CLOUD_QUOTA` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
 | `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE`, baca KV `AI_CLOUD_QUOTA` | `jobs.ai.completed`, `jobs.ai.dlq`, tulis KV kuota, hapus/purge |
 | `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE` | `jobs.ai.>`, KV milik worker, hapus/purge |
 | `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE` | hasil/DLQ, `jobs.ai.>` |

@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from .config import Settings
-from .errors import PermanentJobError, TransientLLMError
+from .errors import LengthExhaustedError, PermanentJobError, TransientLLMError
 from .log import log_context
 from .models import JobRequest
 from .retry import retry_async
@@ -190,7 +190,7 @@ class LlamaClient:
             if choice.get("finish_reason") == "length":
                 # Budget token habis (biasanya untuk reasoning) sebelum jawaban ditulis:
                 # mengulang dengan max_tokens yang sama akan gagal lagi → gagal permanen.
-                raise PermanentJobError(
+                raise LengthExhaustedError(
                     f"max_tokens ({payload.get('max_tokens')}) habis sebelum model menulis jawaban "
                     f"(completion_tokens={(body.get('usage') or {}).get('completion_tokens')}, kemungkinan "
                     "terpakai untuk reasoning); naikkan params.max_tokens"
