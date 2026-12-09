@@ -132,6 +132,11 @@ bertindak bila KV-nya sendiri meminta. Shutdown yang terjadi setelah cancel dimi
 - Setiap aksi tulis dicatat (klien, aksi, target, waktu) di log terstruktur.
 - Service yang punya endpoint tulis **menolak start** bila key tidak diisi.
 - Diimplementasikan bersama service pertama yang membutuhkannya (Supervisor, Langkah 9), bukan di 8a.
+- **9-1 (v3.10.0):** Supervisor `GET /v1/fleet` = Bearer `SUPERVISOR_API_KEY` (`hmac.compare_digest`), service
+  menolak start tanpa key (walau 9-1 belum punya endpoint tulis, `/v1/fleet` memuat `job_id`). `/healthz` dan
+  metrics sengaja tanpa auth. Leader tunggal memakai `KvLease` (bucket `AI_SUPERVISOR`, TTL 3× interval).
+  Supervisor membaca daftar key KV lewat `STREAM.INFO` + filter subject (bukan `kv.keys()`), sehingga user NATS-nya
+  tidak perlu izin membuat consumer di bucket milik worker.
 
 ### 7. Backend cloud dan batas sistem (dari rencana hybrid r4)
 

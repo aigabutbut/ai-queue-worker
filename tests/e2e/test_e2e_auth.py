@@ -49,7 +49,9 @@ CREDS = {
     "gateway": ("aiq-gateway", NATS_PASSWORDS["NATS_GATEWAY_PASSWORD"]),
     "runner": ("agent-runner", NATS_PASSWORDS["NATS_RUNNER_PASSWORD"]),
     "runner_gw": ("agent-gateway", NATS_PASSWORDS["NATS_RUNNER_GATEWAY_PASSWORD"]),
+    "supervisor": ("aiq-supervisor", NATS_PASSWORDS["NATS_SUPERVISOR_PASSWORD"]),
 }
+SUPERVISOR_KEY = "supervisor-e2e"
 
 
 def login(role: str) -> dict[str, str]:
@@ -134,6 +136,18 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
         procs[name] = WorkerProc(proc, stack.workdir / f"auth-{name}.log")
         assert await procs[name].wait_ready(marker=marker), procs[name].log
     procs["runner_gw"].port = runner_gw_port  # type: ignore[attr-defined]
+    # V4 Langkah 9: Supervisor read-only; rute `kosong` sengaja tanpa worker → alert route_no_instance.
+    sup_port = free_port()
+    sup_routes = {**ROUTES, "kosong": {"subject": "jobs.ai.kind.kosong", "backend_id": "b1"}}
+    sup_env = {**base, "SUPERVISOR_ID": "auth-sup", "ROUTES_JSON": json.dumps(sup_routes),
+               "SUPERVISOR_API_KEY": SUPERVISOR_KEY, "HTTP_PORT": str(sup_port), "METRICS_PORT": "0",
+               "SUPERVISOR_INTERVAL": "5", "WRITE_BACKENDS": "true",
+               "BACKENDS_JSON": json.dumps({"b1": {"url": f"http://127.0.0.1:{stack.llama_port}"}}),
+               **login("supervisor")}
+    proc = stack._spawn([sys.executable, "-m", "ai_supervisor"], "auth-supervisor.log", env=sup_env)
+    procs["supervisor"] = WorkerProc(proc, stack.workdir / "auth-supervisor.log")
+    assert await procs["supervisor"].wait_ready(marker="supervisor siap"), procs["supervisor"].log
+    procs["supervisor"].port = sup_port  # type: ignore[attr-defined]
     yield procs
     for p in procs.values():
         p.terminate()
@@ -287,6 +301,45 @@ async def test_cancel_inflight_job_with_own_users(stack: AuthStack, services) ->
     assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
 
 
+def supervisor_fleet(port: int, key: str | None = SUPERVISOR_KEY) -> tuple[int, dict]:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/fleet",
+                                 headers={"Authorization": f"Bearer {key}"} if key else {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+async def test_supervisor_reads_fleet_with_own_user(stack: AuthStack, services) -> None:
+    """V4 9-1: Supervisor membaca registry/consumer/DLQ/slot/kuota/stream dengan user baca-saja, tanpa pelanggaran."""
+    before = len(stack.violations())
+    port = services["supervisor"].port
+    assert (await asyncio.to_thread(supervisor_fleet, port, None))[0] == 401
+    body: dict = {}
+    for _ in range(40):
+        status, body = await asyncio.to_thread(supervisor_fleet, port)
+        if status == 200 and body.get("at") and body.get("workers"):
+            break
+        await asyncio.sleep(0.5)
+    assert body.get("leader") is True and body.get("errors") == [], (body, services["supervisor"].log)
+    routes = {r["kind"]: r["instances"] for r in body["routes"]}
+    assert routes["general"] == ["auth-general"] and routes["analysis"] == ["auth-analysis"], routes
+    assert routes["kosong"] == []
+    assert "route_no_instance" in {a["rule"] for a in body["alerts"] if a["key"] == "kosong"}
+    assert isinstance(body["dlq_messages"], int) and body["backends"]["b1"]["up"] is True
+    assert {c["kind"] for c in body["consumers"]} >= {"general", "analysis", "cloud-analysis"}
+    assert any(q["kind"] == "cloud-analysis" and q["per_day"] == 2 for q in body["quotas"])
+    assert "AI_EVENTS" in {s["name"] for s in body["streams"]}
+    admin = await connect(stack, "admin")
+    try:
+        rec = json.loads((await (await admin.jetstream().key_value("AI_BACKENDS")).get("b1")).value)
+        assert rec["up"] is True
+    finally:
+        await admin.close()
+    assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
+
+
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
     cases = [  # (user, subject yang tidak boleh di-publish)
         ("gateway", "jobs.ai.completed"), ("gateway", "jobs.ai.dlq"), ("gateway", "jobs.agent.run"),
@@ -296,6 +349,8 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         ("runner_gw", "jobs.agent.completed"),
         ("gateway", "ai.events.job.completed"), ("runner_gw", "ai.events.job.completed"),
         ("worker", "ai.events.other"), ("worker", "ai.control.cancel"), ("runner", "ai.control.cancel"),
+        ("supervisor", "jobs.ai.process"), ("supervisor", "$KV.AI_JOB_STATE.x"), ("supervisor", "$KV.AI_WORKERS.x"),
+        ("supervisor", "ai.control.cancel"),
     ]
     for role, subject in cases:
         errors: list[str] = []

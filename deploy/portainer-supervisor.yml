@@ -1,0 +1,42 @@
+# Stack Portainer untuk Supervisor armada (V4 Langkah 9-1): pengamat read-only + alert lewat Gatus.
+# Dipakai sebagai stack web editor (Stacks → Add stack → Web editor); variabel di "Environment variables"
+# (Portainer menyimpannya sebagai stack.env). Jalankan SATU replika (ada leader lease, replika kedua hanya standby).
+#
+# Wajib di stack.env:
+#   IMAGE_TAG, NATS_URL, SUPERVISOR_API_KEY (Bearer untuk GET /v1/fleet; min. panjang wajar),
+#   ROUTES_JSON (sama dengan worker/gateway)
+#   NATS_SUPERVISOR_PASSWORD (user aiq-supervisor; isi juga di stack NATS, lalu redeploy stack NATS)
+# Opsional: BACKENDS_JSON='{"<backend_id>": {"url": "http://host:port", "health_path": "/health"}}',
+#   GATUS_URL + GATUS_TOKEN (external endpoint GATUS_EXTERNAL_KEY, default vm-docker_ai-supervisor),
+#   WRITE_BACKENDS=true (tulis KV AI_BACKENDS untuk eskalasi on_down 13.6), SUPERVISOR_INTERVAL (30),
+#   BACKLOG_THRESHOLD (20) / BACKLOG_MINUTES (10), DLQ_ALERT_MINUTES (30), ORPHAN_SLOT_SECONDS (120),
+#   SUPERVISOR_HTTP_PORT (8092), SUPERVISOR_METRICS_PORT (9120).
+# Jangan isi API key llama.cpp PC di sini: cek backend hanya memakai /health yang publik.
+services:
+  supervisor:
+    image: ghcr.io/aigabutbut/ai-queue-worker:${IMAGE_TAG}
+    entrypoint: ["python", "-m", "ai_supervisor"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    environment:
+      SUPERVISOR_ID: ${SUPERVISOR_ID:-ai-supervisor}
+      HTTP_PORT: "8092"
+      METRICS_PORT: "9120"
+      NATS_USER: aiq-supervisor
+      NATS_PASSWORD: ${NATS_SUPERVISOR_PASSWORD:-}
+    env_file:
+      - path: stack.env
+        required: false
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["${SUPERVISOR_HTTP_PORT:-8092}:8092", "${SUPERVISOR_METRICS_PORT:-9120}:9120"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources: {limits: {memory: 192M}}
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}

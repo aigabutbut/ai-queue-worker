@@ -11,6 +11,8 @@
 #                    NATS_ADMIN_PASSWORD, NATS_WORKER_PASSWORD, NATS_GATEWAY_PASSWORD,
 #                    NATS_RUNNER_PASSWORD, NATS_RUNNER_GATEWAY_PASSWORD (masing-masing min. 16 karakter;
 #                    NATS menolak start bila ada yang kosong/pendek, supaya tidak ada user berkata sandi kosong).
+#                    NATS_SUPERVISOR_PASSWORD (V4 Langkah 9) opsional: kosong → diisi acak saat start, sehingga user
+#                    `aiq-supervisor` ada tapi tidak bisa dipakai (stack lama tetap start tanpa mengubah stack.env).
 #   Urutan aman: isi kata sandi di semua klien dulu (masih mode open), baru ganti ke auth. Rollback: open lagi.
 #
 # Konfigurasi ditulis inline (`configs.content`): stack Git di Portainer CE tidak bisa bind-mount file relatif
@@ -29,6 +31,7 @@ services:
       NATS_GATEWAY_PASSWORD: ${NATS_GATEWAY_PASSWORD:-}
       NATS_RUNNER_PASSWORD: ${NATS_RUNNER_PASSWORD:-}
       NATS_RUNNER_GATEWAY_PASSWORD: ${NATS_RUNNER_GATEWAY_PASSWORD:-}
+      NATS_SUPERVISOR_PASSWORD: ${NATS_SUPERVISOR_PASSWORD:-}
     configs:
       - source: nats-start
         target: /etc/nats/start.sh
@@ -80,7 +83,16 @@ configs:
               echo "NATS_AUTH_MODE=auth: $$v kosong atau kurang dari 16 karakter" >&2
               exit 2
             fi
-          done ;;
+          done
+          # Opsional: Supervisor belum dipasang → kata sandi acak (user tidak bisa dipakai siapa pun).
+          sup="$${NATS_SUPERVISOR_PASSWORD:-}"
+          if [ -z "$$sup" ]; then
+            NATS_SUPERVISOR_PASSWORD="$$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+            export NATS_SUPERVISOR_PASSWORD
+          elif [ "$${#sup}" -lt 16 ]; then
+            echo "NATS_AUTH_MODE=auth: NATS_SUPERVISOR_PASSWORD kurang dari 16 karakter" >&2
+            exit 2
+          fi ;;
         *) echo "NATS_AUTH_MODE harus open atau auth, bukan '$$mode'" >&2; exit 2 ;;
       esac
       echo "nats: mode $$mode"
@@ -184,6 +196,31 @@ configs:
               }
               # Sinyal cancel (V4 8b-2): hanya dengar; keputusan tetap dari KV.
               subscribe: { allow: ["_INBOX.>", "ai.control.cancel"] }
+            } }
+
+          # Supervisor (V4 Langkah 9): BACA status armada (registry, consumer, DLQ, slot, kuota, stream event);
+          # tulis hanya bucket miliknya sendiri (leader lease AI_SUPERVISOR, status backend AI_BACKENDS).
+          { user: "aiq-supervisor", password: $$NATS_SUPERVISOR_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "$$JS.API.INFO", "$$JS.API.STREAM.INFO.AI_JOBS", "$$JS.API.STREAM.INFO.AI_EVENTS",
+                  "$$JS.API.CONSUMER.LIST.AI_JOBS",
+                  "$$JS.API.STREAM.INFO.KV_AI_WORKERS", "$$JS.API.DIRECT.GET.KV_AI_WORKERS.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_WORKERS",
+                  "$$JS.API.STREAM.INFO.KV_AI_LLM_SLOTS", "$$JS.API.DIRECT.GET.KV_AI_LLM_SLOTS.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_LLM_SLOTS",
+                  "$$JS.API.STREAM.INFO.KV_AI_CLOUD_QUOTA", "$$JS.API.DIRECT.GET.KV_AI_CLOUD_QUOTA.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_CLOUD_QUOTA",
+                  "$$JS.API.STREAM.CREATE.KV_AI_SUPERVISOR", "$$JS.API.STREAM.INFO.KV_AI_SUPERVISOR",
+                  "$$JS.API.DIRECT.GET.KV_AI_SUPERVISOR.>", "$$JS.API.STREAM.MSG.GET.KV_AI_SUPERVISOR",
+                  "$$KV.AI_SUPERVISOR.>",
+                  "$$JS.API.STREAM.CREATE.KV_AI_BACKENDS", "$$JS.API.STREAM.INFO.KV_AI_BACKENDS",
+                  "$$JS.API.DIRECT.GET.KV_AI_BACKENDS.>", "$$JS.API.STREAM.MSG.GET.KV_AI_BACKENDS",
+                  "$$KV.AI_BACKENDS.>"
+                ]
+                deny: $$JS_DENY
+              }
+              subscribe: { allow: ["_INBOX.>"] }
             } }
 
           # Gateway HTTP agent-runner: memasukkan run, membaca status.
