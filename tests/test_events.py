@@ -7,7 +7,7 @@ from nats.js.errors import NotFoundError
 from test_agent_runner import Alerts, FakeExecutor
 from test_agent_runner import job as run_job
 from test_agent_runner import make_settings as runner_settings
-from test_escalation import CLOUD_SUBJECT, esc_job, length_error, local
+from test_escalation import CLOUD_SUBJECT, cloud_settings, esc_job, length_error, local
 
 from agent_runner.processor import RunProcessor, RunStateStore
 from agent_runner.sandbox import InfraError
@@ -48,7 +48,7 @@ async def test_event_subject_payload_and_dedup_header():
     [(subject, payload, headers)] = js.published
     body = json.loads(payload)
     assert subject == "ai.events.job.completed"
-    assert headers == {"Nats-Msg-Id": "j-1:completed:2"} and body["event_id"] == "j-1:completed:2"
+    assert headers == {"Nats-Msg-Id": "j-1:heavy:completed:2"} and body["event_id"] == "j-1:heavy:completed:2"
     assert body["job_id"] == "j-1" and body["status"] == "completed" and body["attempt"] == 2
     assert body["source"] == "ai_worker" and body["worker_id"] == "w" and body["backend_id"] == "pc-qwen"
     assert body["kind"] == "heavy" and body["duration_ms"] == 1500 and body["model"] == "m"
@@ -116,6 +116,20 @@ async def test_handoff_emits_escalated(make_harness, tmp_path):
     esc = events(h.js)[1]
     assert esc["escalated_from"] == "general" and esc["to_kind"] == "cloud-analysis"
     assert esc["reason"] == "local_length"
+
+
+async def test_cloud_started_after_handoff_has_own_event_id(make_harness, tmp_path):
+    """Attempt mulai ulang di rute cloud: event_id harus beda per kind, kalau tidak `started` cloud dibuang dedup."""
+    h = local(make_harness, tmp_path, length_error(), events_enabled=True)
+    await h.processor.handle(FakeMsg(esc_job("job-h")))
+    [copy] = h.js.on(CLOUD_SUBJECT)
+    cloud = make_harness(ok_response("dari cloud"), kv=h.kv,
+                         settings_obj=cloud_settings(tmp_path).model_copy(update={"events_enabled": True}))
+    await cloud.processor.handle(FakeMsg(copy, subject=CLOUD_SUBJECT))
+    ids = [hd["Nats-Msg-Id"] for js in (h.js, cloud.js) for s, _, hd in js.published if s.startswith(PREFIX)]
+    assert ids == ["job-h:general:started:1", "job-h:general:escalated:1",
+                   "job-h:cloud-analysis:started:1", "job-h:cloud-analysis:completed:1"]
+    assert len(set(ids)) == len(ids)
 
 
 async def test_event_publish_failure_does_not_change_job_outcome(make_harness, tmp_path):

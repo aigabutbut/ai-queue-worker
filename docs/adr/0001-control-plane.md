@@ -44,8 +44,9 @@ Setiap keputusan di bawah menyebut rujukannya. Pola tanpa rujukan tidak dipakai.
 - Status: `started`, `completed`, `failed`, `retry`, `escalated` (hand-off ke rute cloud, Langkah 13.4).
 - Payload kecil, tanpa isi prompt/hasil:
   `{event_id, job_id, status, kind, worker_id, backend_id, attempt, ts, duration_ms?, reason?, model?,
-  escalated_from?, to_kind?}`. `event_id` deterministik `<job_id>:<status>:<attempt>` sehingga konsumen bisa
-  dedup (header `Nats-Msg-Id` sama).
+  escalated_from?, to_kind?}`. `event_id` deterministik `<job_id>:<kind>:<status>:<attempt>` sehingga konsumen
+  bisa dedup (header `Nats-Msg-Id` sama). `kind` wajib ikut karena attempt mulai ulang di rute cloud setelah hand-off
+  (v3.7.0 tanpa `kind`: `started` cloud dibuang sebagai duplikat; diperbaiki v3.7.1).
 - Stream baru `AI_EVENTS` (`ai.events.>`): `max_age` 7 hari, `max_bytes` 1 GB, `discard=old` (event tertua hilang
   diam-diam saat penuh → Supervisor memberi alert di 80 %). Dibuat oleh skrip, atau saat start bila
   `EVENTS_CREATE_STREAM=true`.

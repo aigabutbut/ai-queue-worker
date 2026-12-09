@@ -5,8 +5,10 @@ Temporal/Argo. Event BUKAN sumber kebenaran (itu KV `AI_JOB_STATE`); event untuk
 dashboard). Karena itu publish **best-effort**: error ditelan (log + metrik), dibatasi `timeout`, dan dipanggil
 SESUDAH ack/nak/term (event `started`: sesudah klaim) sehingga tidak pernah mengubah hasil job.
 
-`event_id` = `<job_id>:<status>:<attempt>` juga dipakai sebagai `Nats-Msg-Id`, jadi publish ulang dalam
-`duplicate_window` stream dibuang server dan konsumen bisa dedup.
+`event_id` = `<job_id>:<kind>:<status>:<attempt>` juga dipakai sebagai `Nats-Msg-Id`, jadi publish ulang dalam
+`duplicate_window` stream dibuang server dan konsumen bisa dedup. `kind` wajib ikut: setelah hand-off eskalasi
+attempt mulai ulang di rute cloud, sehingga tanpa `kind` event `started` cloud sama dengan milik rute lokal dan
+dibuang sebagai duplikat (v3.7.0).
 """
 
 from __future__ import annotations
@@ -78,7 +80,8 @@ class EventPublisher:
         if not self.enabled or not job_id:
             return
         try:
-            event = JobEvent(event_id=f"{job_id}:{status}:{attempt}", job_id=job_id, status=status,
+            event_id = f"{job_id}:{fields.get('kind') or '-'}:{status}:{attempt}"
+            event = JobEvent(event_id=event_id, job_id=job_id, status=status,
                              source=self._source, worker_id=self._worker_id, attempt=attempt,
                              backend_id=fields.pop("backend_id", self._backend_id), **fields)
             await asyncio.wait_for(
