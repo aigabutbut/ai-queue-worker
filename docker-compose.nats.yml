@@ -182,7 +182,8 @@ configs:
                 ]
                 deny: $$JS_DENY
               }
-              subscribe: { allow: ["_INBOX.>"] }
+              # Sinyal cancel (V4 8b-2): hanya dengar; keputusan tetap dari KV.
+              subscribe: { allow: ["_INBOX.>", "ai.control.cancel"] }
             } }
 
           # Gateway HTTP agent-runner: memasukkan run, membaca status.
@@ -190,6 +191,7 @@ configs:
               publish: {
                 allow: [
                   "jobs.agent.run", "$$JS.API.INFO", "$$JS.API.STREAM.INFO.AGENT_JOBS",
+                  "ai.control.cancel",
                   "$$JS.API.STREAM.INFO.KV_AGENT_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AGENT_JOB_STATE.>",
                   "$$JS.API.STREAM.MSG.GET.KV_AGENT_JOB_STATE", "$$KV.AGENT_JOB_STATE.>"
                 ]

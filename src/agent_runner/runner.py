@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import signal
 from pathlib import Path
@@ -79,6 +80,8 @@ class Runner:
                 dlq=DeadLetterPublisher(self.js, self.s.nats_dlq_subject, self.s.nats_publish_timeout),
                 alerter=self.alerter,
             )
+            if self.s.cancel_enabled:
+                await self._subscribe_cancel(processor)
             log.info("agent-runner siap", extra={"subject": self.s.nats_subject, "repos": sorted(self.s.repos),
                                                  "concurrency": self.s.concurrency})
             await self._consume_loop(processor)
@@ -153,6 +156,24 @@ class Runner:
         except Exception as exc:
             raise StartupError(f"gagal membuat consumer {self.s.nats_durable}: {exc!r}") from exc
         return await js.pull_subscribe_bind(self.s.nats_durable, stream=self.s.nats_stream)
+
+    async def _subscribe_cancel(self, processor: RunProcessor) -> None:
+        """Sinyal cepat `ai.control.cancel` (core NATS, boleh hilang). Keputusan tetap dari KV (check_cancel)."""
+        assert self.nc is not None
+        checks: set[asyncio.Task[None]] = set()
+
+        async def on_cancel(msg) -> None:
+            try:
+                job_id = json.loads(msg.data).get("job_id")
+            except (ValueError, AttributeError):
+                return
+            if isinstance(job_id, str):
+                task = asyncio.create_task(processor.check_cancel(job_id), name="cancel-check")
+                checks.add(task)
+                task.add_done_callback(checks.discard)
+
+        await self.nc.subscribe(self.s.nats_cancel_subject, cb=on_cancel)
+        log.info("mendengarkan sinyal cancel", extra={"subject": self.s.nats_cancel_subject})
 
     async def _consume_loop(self, processor: RunProcessor) -> None:
         streak = 0

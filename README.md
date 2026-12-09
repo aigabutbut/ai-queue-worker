@@ -458,8 +458,8 @@ pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 1
 | `aiq-admin` | `NATS_ADMIN_PASSWORD` | skrip operasional (`drain_v2_to_v1.py`, `resilience_homelab.py`, `publish_job.py`) | semua | — |
 | `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, `jobs.ai.cloud.>` (hand-off eskalasi), API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` / `AI_CLOUD_QUOTA` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
 | `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE`, baca KV `AI_CLOUD_QUOTA` | `jobs.ai.completed`, `jobs.ai.dlq`, tulis KV kuota, hapus/purge |
-| `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE` | `jobs.ai.>`, KV milik worker, hapus/purge |
-| `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE` | hasil/DLQ, `jobs.ai.>` |
+| `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE`, dengar `ai.control.cancel` | `jobs.ai.>`, KV milik worker, hapus/purge |
+| `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE`, sinyal `ai.control.cancel` | hasil/DLQ, `jobs.ai.>` |
 
 Klien membaca `NATS_USER` + `NATS_PASSWORD` (atau `NATS_TOKEN`); user + password hanya dikirim bila password
 terisi. Compose sudah mengisi `NATS_USER` per service; cukup isi kata sandinya:
@@ -596,7 +596,7 @@ Pembatal dicatat di `cancel_requested.by` (nama klien gateway) dan di log.
 
 | Variabel | Default | Keterangan |
 |---|---|---|
-| `CANCEL_ENABLED` | `false` | gateway menerima `DELETE`; worker mendengar sinyal. Aktifkan setelah SEMUA stack v3.8.0 |
+| `CANCEL_ENABLED` | `false` | gateway menerima `DELETE`; worker mendengar sinyal. Aktifkan setelah SEMUA stack v3.8.0. agent-runner punya flag yang sama (v3.9.0, `DELETE /v1/runs/{id}`, lihat [deploy/agent-runner](deploy/agent-runner/README.md)) |
 | `CANCEL_SLOT_GRACE` | `30` | detik menunggu backend berhenti sebelum slot dilepas (diabaikan bila `LLM_CANCEL_VERIFIED=true`) |
 | `NATS_CANCEL_SUBJECT` | `ai.control.cancel` | subject sinyal (core NATS) |
 
@@ -699,7 +699,7 @@ src/ai_worker/
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
 | **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
-| **V4** | 🚧 dikerjakan (8a lease + event job v3.7; 8b cancel job v3.8; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
+| **V4** | 🚧 dikerjakan (8a lease + event job v3.7; 8b cancel job v3.8 worker / v3.9 agent-runner; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Lapisan orkestrasi terpisah di atas NATS (Agent Lifecycle Controller): alur multi-langkah (Architect → Builder → QA → Security → review manusia) dengan pelaksana pluggable (worker, agent-runner, n8n, harness agen lain). **Berdampingan dengan n8n, tidak menggantikannya.** Hanya pola orkestrasi yang sudah teruji (Temporal/Conductor/Argo). |
 
 Riwayat rilis:

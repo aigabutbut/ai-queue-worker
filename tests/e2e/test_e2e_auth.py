@@ -127,7 +127,7 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
         MAX_ATTEMPTS="1", NATS_MAX_DELIVER="3", NATS_ACK_WAIT="10", NATS_NAK_DELAY="1", JOB_TIMEOUT="60",
         STEP_TIMEOUT="30", METRICS_PORT="0", ALIVE_FILE=str(stack.workdir / "runner.alive"), SHUTDOWN_TIMEOUT="5",
         GATEWAY_PORT=str(runner_gw_port), GATEWAY_API_KEY=RUNNER_KEY, NATS_CONNECT_TIMEOUT="10",
-        EVENTS_ENABLED="true")
+        EVENTS_ENABLED="true", CANCEL_ENABLED="true")
     for name, module, marker in (("runner", "agent_runner", "agent-runner siap"),
                                  ("runner_gw", "agent_runner.gateway", "gateway runner siap")):
         proc = stack._spawn([sys.executable, "-m", module], f"auth-{name}.log", env={**base, **login(name)})
@@ -267,6 +267,23 @@ async def test_cancel_inflight_job_with_own_users(stack: AuthStack, services) ->
     assert body["status"] == "cancelled" and body["result"] is None, body
     status, body = await asyncio.to_thread(stack.gateway, "DELETE", "/v1/jobs/auth-chat-1")
     assert status == 409 and body["status"] == "completed", body
+
+    # V4 8b-2: gateway runner menulis tombstone & mengirim sinyal; runner mendengar sinyal (izin dari compose).
+    port = services["runner_gw"].port
+    status, body = await asyncio.to_thread(runner_call, port, "DELETE", "/v1/runs/auth-run-cancel?reason=e2e")
+    assert status == 200 and body["status"] == "cancelled", body
+    admin = await connect(stack, "admin")
+    try:
+        kv = await admin.jetstream().key_value("AGENT_JOB_STATE")
+        await kv.put("auth-run-live", json.dumps({"status": "running", "runner_id": "runner-lain", "attempts": 1,
+                                                  "lease_until": 4102444800}).encode())
+    finally:
+        await admin.close()
+    status, body = await asyncio.to_thread(runner_call, port, "DELETE", "/v1/runs/auth-run-live?reason=e2e")
+    assert status == 202 and body["cancel_requested"]["reason"] == "e2e", body
+    status, body = await asyncio.to_thread(runner_call, port, "DELETE", "/v1/runs/auth-run-1")
+    assert status == 409, body
+    assert "mendengarkan sinyal cancel" in services["runner"].log
     assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
 
 
