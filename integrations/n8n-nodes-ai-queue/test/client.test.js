@@ -8,6 +8,7 @@ const {
 	InvalidInputError,
 	JOB_ID_PATTERN,
 	applyDataClass,
+	applyEscalation,
 	applyKind,
 	generateJobId,
 	kindOptions,
@@ -264,4 +265,13 @@ test('embedding: job dikirim apa adanya dan hasil besar dari stream diterima', a
 	const view = await waitForJob(g.request, g.sleep, { job: ejob }, { waitSeconds: 60, now: g.now });
 	assert.deepEqual(g.calls[0].body, { job_id: 'e-2', task: 'embedding', input: ['a', 'b'], kind: 'embed' });
 	assert.equal(toItem(view).dim, 1);
+});
+
+test('applyEscalation: mati tidak mengubah payload, hidup butuh data_class normal', () => {
+	for (const v of [false, undefined, null, 'true']) {
+		assert.equal(applyEscalation(job, v), job);
+	}
+	const normal = { ...job, data_class: 'normal' };
+	assert.deepEqual(applyEscalation(normal, true), { ...normal, routing: { escalate_on_fail: true } });
+	assert.throws(() => applyEscalation(job, true), InvalidInputError);
 });

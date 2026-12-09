@@ -183,7 +183,8 @@ async def test_gateway_routes_list(routed, plain):
     body = await (await routed[0].get("/v1/routes", headers=AUTH)).json()
     assert body["routing"] is True and body["default_kind"] == "general"
     assert {r["kind"] for r in body["routes"]} == set(TABLE)
-    assert all(set(r) == {"kind", "subject", "backend_id", "task", "provider", "data_class"} for r in body["routes"])
+    assert all(set(r) == {"kind", "subject", "backend_id", "task", "provider", "data_class", "escalate", "cloud_quota"}
+               for r in body["routes"])
     assert await (await plain[0].get("/v1/routes", headers=AUTH)).json() == {
         "routing": False, "default_kind": None, "routes": []}
     assert (await routed[0].get("/v1/routes")).status == 401

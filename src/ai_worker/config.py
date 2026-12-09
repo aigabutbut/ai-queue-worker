@@ -113,6 +113,9 @@ class Settings(BaseSettings):
     # Jenis backend worker ini. Harus sama dengan `provider` rute WORKER_ROUTE (gagal start bila beda), sehingga
     # worker ke proxy cloud tidak bisa melayani rute lokal (atau sebaliknya) karena salah konfigurasi.
     llm_provider: Literal["local", "cloud"] = "local"
+    # Langkah 13.3: pemilik menyatakan backend ini benar-benar berhenti generate saat koneksi klien diputus
+    # (fakta F8). Wajib true agar rute dengan `escalate.on` berisi "timeout" boleh dilayani worker ini.
+    llm_cancel_verified: bool = False
     llm_health_fail_threshold: int = Field(default=3, ge=1)
     llm_unavailable_nak_delay: float = Field(default=10.0, ge=0)
     llm_down_poll_interval: float = Field(default=2.0, gt=0)

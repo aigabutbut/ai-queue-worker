@@ -298,7 +298,9 @@ class JobProcessor:
         # 4. Hasil durabel → ack.
         common = dict(job_id=job.job_id, model=response.model, usage=response.usage, attempt=attempts,
                       llm_attempts=response.attempts, duration_ms=int((time.monotonic() - started) * 1000),
-                      worker_id=self.worker_id, metadata=job.metadata, source_client=job.source_client)
+                      worker_id=self.worker_id, metadata=job.metadata, source_client=job.source_client,
+                      escalated_from=job.escalated_from, escalate_reason=job.escalate_reason,
+                      local_attempts=job.local_attempts)
         if isinstance(response, EmbeddingResponse):
             result = JobResult(schema_version=2, output="", output_type="embedding", embedding=response.vectors,
                                dim=response.dim, **common)
@@ -463,6 +465,9 @@ class JobProcessor:
             original_subject=msg.subject,
             stream_sequence=stream_seq,
             original_payload=msg.data[: self._s.max_payload_bytes].decode("utf-8", errors="replace"),
+            escalated_from=job.escalated_from if job else None,
+            escalate_reason=job.escalate_reason if job else None,
+            local_attempts=job.local_attempts if job else None,
         )
         try:
             await self._dlq.publish(letter)

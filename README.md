@@ -225,6 +225,7 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `LLM_HEALTH_PATH` | `/health` | path health backend (gate dibuka hanya oleh 200) |
 | `LLM_503_IS_LOADING` | `true` | 503 = backend memuat model (ditunda, tidak dihitung); `false` untuk proxy cloud |
 | `LLM_STREAM` | `false` | `true`: chat dipanggil dengan stream (SSE) dan digabung di worker; wajib untuk 9router |
+| `LLM_CANCEL_VERIFIED` | `false` | `true` = backend terbukti berhenti generate saat klien memutus koneksi; wajib bila rute worker punya `escalate.on` berisi `timeout` |
 | `SLOT_LEASE_SECONDS` | max(30, 3 × `NATS_ACK_WAIT`/4) | harus ≥ 2 × interval heartbeat |
 | `SLOT_POLL_INTERVAL` | `1` | jeda (+ jitter 0–50%) saat semua slot penuh |
 | `SLOT_FETCH_TIMEOUT` | `0.1` | timeout `fetch(batch=1)` saat memegang slot |
@@ -296,6 +297,35 @@ dengan `provider` rutenya, atau bila `LLM_PROVIDER=cloud` tanpa tabel rute.
 **Urutan rollout schema 3:** gateway & worker versi baru dulu dengan `ROUTES_JSON` lama (`Route` dan `JobRequest`
 menolak field yang tidak dikenal, jadi versi lama gagal start dengan rute ber-`provider`), baru tambahkan rute cloud,
 baru produsen mengirim `data_class`. Worker versi lama mengirim job schema 3 ke DLQ `invalid_job`.
+
+### Hybrid lokal–cloud (eskalasi)
+
+Model lokal tetap pilihan utama; cloud hanya cadangan untuk job yang **boleh** ke cloud. Langkah 13.3 menyiapkan
+tabel rute dan schema; worker yang menjalankan hand-off menyusul (13.4: `length`/`timeout`, 13.6: backend lokal
+mati). Sampai itu, field ini hanya divalidasi dan ditampilkan di `GET /v1/routes`.
+
+```json
+"general": {"subject": "jobs.ai.process", "backend_id": "vm100-gptoss", "data_class": "normal",
+            "escalate": {"to_kind": "cloud-analysis", "after_s": 120, "on": ["length"]}},
+"cloud-analysis": {"subject": "jobs.ai.cloud.analysis", "backend_id": "9router", "provider": "cloud",
+                   "data_class": "normal", "cloud_quota": {"per_day": 200}}
+```
+
+- **Rute** (gagal start bila salah): `escalate` hanya di rute lokal ber-`data_class: normal`; `to_kind` wajib rute
+  cloud dengan `task` sama dan tanpa `escalate` sendiri (tanpa rantai); `on` ⊆ `timeout`, `length` (tanpa ganda);
+  `after_s` > 0; `on_down_s` diterima tapi belum aktif (13.6, log peringatan). `cloud_quota.per_day` ≥ 1 hanya di
+  rute cloud (dipakai 13.5).
+- **Worker rute itu saja:** `escalate.after_s` < `JOB_TIMEOUT`, dan `on` berisi `timeout` butuh
+  `LLM_CANCEL_VERIFIED=true` (pemilik menyatakan backend berhenti generate saat klien memutus koneksi, fakta F8),
+  agar GPU lokal tidak terus bekerja sementara cloud mengerjakan job yang sama.
+- **Job (schema 3):** `routing: {"escalate_on_fail": true}` = job boleh dieskalasi; wajib `data_class: "normal"`
+  (job sensitif tidak pernah dieskalasi). `escalated_from`, `escalate_reason` (`local_timeout` | `local_length` |
+  `local_down`) dan `local_attempts` hanya ditulis worker saat hand-off; gateway menolaknya dari klien (400). Hasil,
+  DLQ dan status KV membawa field yang sama (`null` di job biasa); status KV juga `escalated_to`.
+- **Node n8n 0.3.1:** opsi **Escalate on Fail** (muncul bila Data Class = Normal, hanya operasi chat).
+- **Urutan rollout:** (1) semua gateway & worker ke image baru dengan `ROUTES_JSON` lama, (2) baru isi `escalate` /
+  `cloud_quota` (versi lama gagal start karena field tak dikenal), (3) baru produsen mengirim `routing` (worker lama
+  mengirimnya ke DLQ `invalid_job`).
 
 **Backend kedua + rute tambahan di Portainer.** [deploy/portainer-heavy.yml](deploy/portainer-heavy.yml) adalah
 stack web editor untuk backend kedua (`worker-heavy` di `jobs.ai.heavy` + `gateway-heavy`) dengan service

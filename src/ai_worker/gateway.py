@@ -42,7 +42,7 @@ from .clients import ANONYMOUS_CLIENT
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
-from .models import V2_FIELDS, V3_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .models import V2_FIELDS, V3_FIELDS, WORKER_ONLY_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
 from .natsauth import auth_options
 from .routes import Route
 from .sinks import JetStreamPublisher
@@ -173,6 +173,10 @@ class Gateway:
                     data["schema_version"] = 3
                 elif any(data.get(f) is not None for f in V2_FIELDS):
                     data["schema_version"] = 2
+            own = [f for f in WORKER_ONLY_FIELDS if data.get(f) is not None]
+            if own:
+                return web.json_response({"error": f"field {', '.join(own)} hanya diisi worker (eskalasi), "
+                                                   "bukan klien"}, status=400)
         payload = json.dumps(data).encode()
         try:
             job = parse_job(payload, max_bytes=self.s.max_payload_bytes, max_tokens_cap=self.s.llm_max_tokens_cap,

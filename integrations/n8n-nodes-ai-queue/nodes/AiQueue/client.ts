@@ -251,6 +251,18 @@ export function applyDataClass<T extends Record<string, unknown>>(job: T, dataCl
 	return { ...job, data_class: 'normal' };
 }
 
+/**
+ * Tempelkan `routing.escalate_on_fail` (Langkah 13.3). Mati (bawaan) = job tidak diubah. Hidup = rute lokal boleh
+ * menyerahkan job ke rute cloud bila gagal (tabel rute `escalate`), jadi job wajib `data_class: normal`.
+ */
+export function applyEscalation<T extends Record<string, unknown>>(job: T, escalate: unknown): T {
+	if (escalate !== true) return job;
+	if (job.data_class !== 'normal') {
+		throw new InvalidInputError('Escalate on Fail needs Data Class "Normal": sensitive jobs never go to the cloud');
+	}
+	return { ...job, routing: { escalate_on_fail: true } };
+}
+
 export interface KindOption {
 	name: string;
 	value: string;
