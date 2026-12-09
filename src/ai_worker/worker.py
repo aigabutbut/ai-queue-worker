@@ -10,12 +10,15 @@ import logging
 import random
 import signal
 from pathlib import Path
+from typing import Any
 
 import nats
 from nats.aio.client import Client as NATS
 from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
 from nats.js.errors import BucketNotFoundError, NotFoundError
+
+from ai_common.events import EventPublisher, ensure_events_stream
 
 from . import metrics
 from .alerter import GatusReporter, build_alerter
@@ -100,6 +103,8 @@ class Worker:
             assert self.js is not None
             await self._validate_stream(self.js)
             kv = await self._ensure_kv(self.js)
+            if self.s.events_enabled and self.s.events_create_stream:
+                await ensure_events_stream(self.js, self.s.events_stream)
             self.registry = InstanceRegistry(await self._ensure_registry_kv(self.js), self.s)
             await self.registry.register()
             self._sub = await self._subscribe(self.js)
@@ -117,10 +122,14 @@ class Worker:
                 slot_pool=self.slot_pool,
                 quota=await self._quota_store(self.js),
                 handoff_js=self.js if self._escalates() else None,
+                events=EventPublisher(self.js, enabled=self.s.events_enabled, source="ai_worker",
+                                      worker_id=self.s.worker_id, backend_id=self.s.backend_id,
+                                      timeout=min(2.0, self.s.nats_publish_timeout)),
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
             self._aux_tasks.append(asyncio.create_task(
-                self.registry.run(self.stop_event, lambda: len(self._inflight)), name="registry"))
+                self.registry.run(self.stop_event, lambda: len(self._inflight), self._registry_details),
+                name="registry"))
             for reporter in self.alerter.alerters:
                 if isinstance(reporter, GatusReporter):
                     self._aux_tasks.append(asyncio.create_task(reporter.run(self.stop_event), name="gatus-push"))
@@ -298,6 +307,10 @@ class Worker:
                 storage=StorageType.FILE,
                 description="ai-queue-worker slot pool backend LLM",
             )
+
+    def _registry_details(self) -> dict[str, Any]:
+        return {"jobs": self.processor.active_job_ids if self.processor else [],
+                "slots": self.slot_pool.held if self.slot_pool else 0}
 
     async def _discover_slots(self) -> int | None:
         found = await self.llm.discover_slots()

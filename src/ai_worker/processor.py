@@ -23,6 +23,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from ai_common.events import EventPublisher
+
 from . import metrics
 from .alerter import MultiAlerter, TelegramAlerter
 from .config import Settings
@@ -116,6 +118,7 @@ class JobProcessor:
         slot_pool: SlotPool | None = None,
         quota: CloudQuotaStore | None = None,
         handoff_js: Any = None,
+        events: EventPublisher | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._s = settings
@@ -131,10 +134,18 @@ class JobProcessor:
         self._quota = quota
         self._handoff_js = handoff_js  # JetStream untuk publish hand-off eskalasi (13.4)
         self._active_jobs: set[str] = set()
+        self._events = events or EventPublisher.disabled()
 
     @property
     def worker_id(self) -> str:
         return self._s.worker_id
+
+    @property
+    def active_job_ids(self) -> list[str]:
+        return sorted(self._active_jobs)
+
+    def _kind(self, job: JobRequest | None) -> str | None:
+        return (job.kind if job is not None else None) or self._s.served_kind
 
     # ------------------------------------------------------------------ entry
     async def handle(self, msg: JsMsg, slot: Slot | None = None) -> None:
@@ -259,6 +270,8 @@ class JobProcessor:
         ctx.update(lease=lease, attempts=attempts, timeouts=timeouts)
         bind(attempt=attempts)
         log.info("job diklaim, mulai diproses")
+        await self._events.emit("started", job_id=job.job_id, attempt=attempts, kind=self._kind(job),
+                                escalated_from=job.escalated_from)
 
         # 3. Inference.
         started = time.monotonic()
@@ -322,6 +335,8 @@ class JobProcessor:
                 owned = await self._release(lease, attempts, error, timeouts)
                 await msg.nak(delay=delay if owned else None)
                 metrics.JOBS_PROCESSED.labels("retried").inc()
+                await self._events.emit("retry", job_id=job.job_id, attempt=attempts, kind=self._kind(job),
+                                        reason=reason)
             return
 
         # 4. Hasil durabel → ack.
@@ -361,6 +376,9 @@ class JobProcessor:
         await msg.ack()
         metrics.JOBS_PROCESSED.labels("completed").inc()
         self._alerter.record_success()
+        await self._events.emit("completed", job_id=job.job_id, attempt=attempts, kind=self._kind(job),
+                                duration_ms=result.duration_ms, model=result.model,
+                                escalated_from=job.escalated_from)
         log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
 
     async def _run_inference(self, job: JobRequest, *, local_sem: bool = True,
@@ -508,6 +526,8 @@ class JobProcessor:
         await msg.ack()
         metrics.ESCALATED.labels(from_kind, to_kind, escalate_reason).inc()
         metrics.JOBS_PROCESSED.labels("escalated").inc()
+        await self._events.emit("escalated", job_id=job.job_id, attempt=attempts, kind=from_kind,
+                                escalated_from=from_kind, to_kind=to_kind, reason=escalate_reason)
         log.info("job dioper ke rute cloud", extra={"from_kind": from_kind, "to_kind": to_kind,
                                                     "reason": escalate_reason, "local_attempts": attempts})
         return True
@@ -659,6 +679,8 @@ class JobProcessor:
             await self._fail_unclaimed(job_id, reason, error, attempts)
         await msg.term()
         metrics.JOBS_PROCESSED.labels("dead_lettered").inc()
+        await self._events.emit("failed", job_id=job_id, attempt=attempts, kind=self._kind(job), reason=reason,
+                                escalated_from=job.escalated_from if job else None)
         log.warning("job dipindahkan ke DLQ", extra={"reason": reason})
 
     async def _fail_unclaimed(self, job_id: str | None, reason: str, error: str, attempts: int) -> None:

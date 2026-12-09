@@ -15,9 +15,9 @@ import contextlib
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -38,6 +38,9 @@ class RegistryKV(Protocol):
     async def delete(self, key: str, last: int | None = None) -> bool: ...
 
 
+MAX_LISTED_JOBS = 20  # batas daftar job_id di catatan registry (catatan tetap kecil)
+
+
 class WorkerRecord(BaseModel):
     worker_id: str
     instance_nonce: str
@@ -47,6 +50,10 @@ class WorkerRecord(BaseModel):
     backend_id: str | None = None  # diisi saat SLOT_POOL_ENABLED
     concurrency: int
     inflight: int = 0
+    # V4 8a-2 (opsional; pembaca lama mengabaikannya)
+    routes: list[str] = Field(default_factory=list)
+    inflight_jobs: list[str] = Field(default_factory=list)
+    slots_held: int = 0
     started_at: datetime = Field(default_factory=utcnow)
     lease_until: float
 
@@ -59,6 +66,9 @@ class InstanceRegistry:
         self.nonce = secrets.token_hex(8)
         self._started_at = utcnow()
         self._inflight = 0
+        self._jobs: list[str] = []
+        self._slots_held = 0
+        self._routes = [settings.served_kind] if settings.served_kind else []
         self._lease = KvLease(kv, settings.worker_id, ttl=settings.registry_lease_seconds,
                               make_value=self._record, read_expiry=self._expiry, clock=clock, sleep=sleep)
 
@@ -76,7 +86,8 @@ class InstanceRegistry:
             worker_id=self._s.worker_id, instance_nonce=self.nonce, version=__version__,
             subject=self._s.nats_subject, durable=self._s.nats_durable, concurrency=self._s.worker_concurrency,
             backend_id=self._s.backend_id if self._s.slot_pool_enabled else None,
-            inflight=self._inflight, started_at=self._started_at, lease_until=lease_until,
+            inflight=self._inflight, routes=self._routes, inflight_jobs=self._jobs[:MAX_LISTED_JOBS],
+            slots_held=self._slots_held, started_at=self._started_at, lease_until=lease_until,
         ).model_dump_json().encode()
 
     @staticmethod
@@ -104,22 +115,30 @@ class InstanceRegistry:
         if outcome == "taken_over":
             log.info("catatan registry lama diambil alih (restart setelah crash?)", extra={"key": self.key})
 
-    async def refresh(self, inflight: int) -> None:
+    async def refresh(self, inflight: int, *, jobs: Iterable[str] | None = None, slots: int | None = None,
+                      routes: list[str] | None = None) -> None:
         self._inflight = inflight
+        if jobs is not None:
+            self._jobs = sorted(jobs)[:MAX_LISTED_JOBS]
+        if slots is not None:
+            self._slots_held = slots
+        if routes is not None:
+            self._routes = list(routes)
         if self._lease.lost or self._lease.revision is None:
             return
         if not await self._lease.renew():
             log.error("catatan registry WORKER_ID ini diambil alih instance lain; berhenti memperbarui",
                       extra={"key": self.key})
 
-    async def run(self, stop_event: asyncio.Event, inflight: Callable[[], int]) -> None:
+    async def run(self, stop_event: asyncio.Event, inflight: Callable[[], int],
+                  details: Callable[[], dict[str, Any]] | None = None) -> None:
         while not stop_event.is_set():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), self._s.registry_interval)
             if stop_event.is_set():
                 return
             try:
-                await self.refresh(inflight())
+                await self.refresh(inflight(), **(details() if details else {}))
             except Exception as exc:  # NATS putus sesaat: coba lagi di periode berikut
                 log.warning("gagal memperbarui registry", extra={"error": repr(exc)})
 

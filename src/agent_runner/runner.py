@@ -15,6 +15,7 @@ from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
 from nats.js.errors import BucketNotFoundError, NotFoundError
 
+from ai_common.events import ensure_events_stream
 from ai_worker.alerter import GatusReporter
 from ai_worker.dlq import DeadLetterPublisher
 from ai_worker.natsauth import auth_options
@@ -65,6 +66,8 @@ class Runner:
             await self._ensure_stream(self.js)
             kv = await self._ensure_kv(self.js)
             await self._ensure_output_streams(self.js)
+            if self.s.events_enabled and self.s.events_create_stream:
+                await ensure_events_stream(self.js, self.s.events_stream)
             self._sub = await self._subscribe(self.js)
             if self.s.gatus_enabled:
                 self._http = httpx.AsyncClient(timeout=10.0)

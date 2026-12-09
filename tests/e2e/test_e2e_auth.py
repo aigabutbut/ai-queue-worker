@@ -22,6 +22,7 @@ import nats
 import pytest
 import pytest_asyncio
 
+from ai_common.events import ensure_events_stream
 from e2e_stack import NATS_PASSWORDS, PROJECT_SRC, AuthStack, WorkerProc, find_nats_server, free_port, wait_for
 
 NATS_BIN = find_nats_server()
@@ -92,8 +93,11 @@ def runner_call(port: int, method: str, path: str, body: dict | None = None) -> 
 async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
     """Worker (2 rute, slot pool) + gateway ai-queue-worker, runner + gateway agent-runner, masing-masing user-nya."""
     procs: dict[str, WorkerProc] = {}
+    admin = await connect(stack, "admin")  # stream event dibuat admin (worker/runner hanya publish, ADR 0001 §2)
+    await ensure_events_stream(admin.jetstream())
+    await admin.close()
     common = {"ROUTES_JSON": json.dumps(ROUTES), "BACKEND_ID": "b1", "SLOT_POOL_ENABLED": "true",
-              "LLM_CANCEL_VERIFIED": "true",
+              "LLM_CANCEL_VERIFIED": "true", "EVENTS_ENABLED": "true",
               "KV_MAX_RESULT_BYTES": "1024"}  # hasil besar → stream, dibaca gateway lewat MSG.GET
     procs["worker"] = stack.start_worker("auth-worker", WORKER_ID="auth-general", **common, **login("worker"))
     procs["route"] = stack.start_worker(
@@ -122,7 +126,8 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
         DOCKER_BIN="/bin/false", REPOS=json.dumps({"demo/repo": {"url": f"file://{stack.workdir}/tidak-ada.git"}}),
         MAX_ATTEMPTS="1", NATS_MAX_DELIVER="3", NATS_ACK_WAIT="10", NATS_NAK_DELAY="1", JOB_TIMEOUT="60",
         STEP_TIMEOUT="30", METRICS_PORT="0", ALIVE_FILE=str(stack.workdir / "runner.alive"), SHUTDOWN_TIMEOUT="5",
-        GATEWAY_PORT=str(runner_gw_port), GATEWAY_API_KEY=RUNNER_KEY, NATS_CONNECT_TIMEOUT="10")
+        GATEWAY_PORT=str(runner_gw_port), GATEWAY_API_KEY=RUNNER_KEY, NATS_CONNECT_TIMEOUT="10",
+        EVENTS_ENABLED="true")
     for name, module, marker in (("runner", "agent_runner", "agent-runner siap"),
                                  ("runner_gw", "agent_runner.gateway", "gateway runner siap")):
         proc = stack._spawn([sys.executable, "-m", module], f"auth-{name}.log", env={**base, **login(name)})
@@ -170,6 +175,29 @@ async def test_services_run_with_own_users_without_violations(stack: AuthStack, 
     assert status in (200, 202), body
     status, body = await asyncio.to_thread(runner_call, port, "GET", "/v1/runs/auth-run-1?wait=60")
     assert body.get("status") in ("completed", "failed"), (body, services["runner"].log)
+
+    # V4 8a-2: event job terbit ke AI_EVENTS dengan user masing-masing (tanpa pelanggaran izin).
+    def seen(job_id: str) -> list[str]:
+        return [e["status"] for e in events if e["job_id"] == job_id]
+    events: list[dict] = []
+    sub = await admin.jetstream().subscribe("ai.events.job.>", stream="AI_EVENTS", ordered_consumer=True)
+
+    async def drain() -> bool:
+        while True:
+            try:
+                msg = await sub.next_msg(timeout=0.5)
+            except TimeoutError:
+                break
+            events.append(json.loads(msg.data))
+        return "completed" in seen("auth-chat-1") and seen("auth-run-1")[-1:] in (["completed"], ["failed"])
+    for _ in range(20):
+        if await drain():
+            break
+    assert seen("auth-chat-1") == ["started", "completed"], events
+    assert seen("auth-run-1")[0] == "started", events
+    chat = [e for e in events if e["job_id"] == "auth-chat-1"]
+    assert {e["source"] for e in chat} == {"ai_worker"} and chat[1]["worker_id"] == "auth-general", chat
+    await sub.unsubscribe()
     await admin.close()
 
     assert stack.violations() == [], "\n".join(stack.violations())
@@ -219,6 +247,8 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         ("worker", "jobs.agent.run"), ("worker", "$KV.AGENT_JOB_STATE.x"),
         ("runner", "jobs.ai.process"), ("runner", "$KV.AI_JOB_STATE.x"), ("runner_gw", "jobs.ai.process"),
         ("runner_gw", "jobs.agent.completed"),
+        ("gateway", "ai.events.job.completed"), ("runner_gw", "ai.events.job.completed"),
+        ("worker", "ai.events.other"),
     ]
     for role, subject in cases:
         errors: list[str] = []
