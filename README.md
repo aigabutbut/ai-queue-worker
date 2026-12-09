@@ -636,7 +636,7 @@ external-endpoints:
 
 Dengan `EVENTS_ENABLED=true`, worker dan agent-runner menerbitkan event kecil ke `ai.events.job.<status>`
 (`started`, `completed`, `failed`, `retry`, `escalated`) untuk pengamat (Supervisor, dashboard, ALC). Isinya
-tanpa prompt/hasil: `event_id` (`<job_id>:<status>:<attempt>`, juga `Nats-Msg-Id`), `job_id`, `status`,
+tanpa prompt/hasil: `event_id` (`<job_id>:<kind>:<status>:<attempt>`, juga `Nats-Msg-Id`), `job_id`, `status`,
 `source`, `worker_id`, `attempt`, `ts`, dan bila ada `kind`, `backend_id`, `duration_ms`, `reason`, `model`,
 `escalated_from`, `to_kind`.
 
