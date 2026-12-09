@@ -24,8 +24,12 @@ SCHEMA_VERSION = 1  # versi hasil / DLQ; JobRequest menerima 1, 2, dan 3
 # Field yang hanya sah di schema_version 2. Semuanya default None: gateway me-serialize dengan
 # exclude_none=True sehingga job tanpa field v2 tetap v1 murni (bisa dibaca worker v1).
 V2_FIELDS = ("kind", "task", "input")
-# Field schema_version 3 (kebijakan data, Langkah 13.1b). Juga default None, jadi job tanpa field ini tidak berubah.
-V3_FIELDS = ("data_class", "source_client")
+# Field schema_version 3 (kebijakan data 13.1b + eskalasi 13.3). Juga default None, jadi job tanpa field ini tidak
+# berubah.
+V3_FIELDS = ("data_class", "source_client", "routing", "escalated_from", "escalate_reason", "local_attempts")
+# Field eskalasi yang hanya ditulis worker saat hand-off lokal → cloud (13.4/13.6); klien gateway tidak boleh mengisi.
+WORKER_ONLY_FIELDS = ("escalated_from", "escalate_reason", "local_attempts")
+EscalateReason = Literal["local_timeout", "local_length", "local_down"]
 CLIENT_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,47}$"
 EMBED_MAX_INPUTS = 256
 # Dipakai juga sebagai key KV & nama file → dibatasi ke karakter aman.
@@ -66,6 +70,14 @@ class GenerationParams(BaseModel):
         return v
 
 
+class Routing(BaseModel):
+    """Preferensi routing per job (schema 3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    escalate_on_fail: bool = False  # boleh dieskalasi ke rute cloud (`escalate` di tabel rute) bila lokal gagal
+
+
 class JobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -87,6 +99,11 @@ class JobRequest(BaseModel):
     data_class: Literal["sensitive", "normal"] | None = None
     # Nama klien gateway yang mengirim job (ditulis gateway; nilai dari klien ditimpa). Untuk audit.
     source_client: str | None = Field(default=None, pattern=CLIENT_NAME_PATTERN)
+    # --- schema v3 (Langkah 13.3, eskalasi) ---
+    routing: Routing | None = None
+    escalated_from: str | None = Field(default=None, pattern=KIND_PATTERN)  # rute lokal asal (ditulis worker)
+    escalate_reason: EscalateReason | None = None
+    local_attempts: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _one_input(self, info: ValidationInfo) -> JobRequest:
@@ -96,6 +113,9 @@ class JobRequest(BaseModel):
         used_v3 = [f for f in V3_FIELDS if getattr(self, f) is not None]
         if self.schema_version < 3 and used_v3:
             raise ValueError(f"field {', '.join(used_v3)} butuh schema_version 3")
+        if self.routing is not None and self.routing.escalate_on_fail and self.effective_data_class != "normal":
+            raise ValueError("routing.escalate_on_fail butuh data_class 'normal' (job sensitif tidak pernah "
+                             "dieskalasi ke cloud)")
         if self.is_embedding:
             if self.input is None:
                 raise ValueError("task 'embedding' butuh 'input' (daftar teks)")
@@ -170,6 +190,10 @@ class JobResult(BaseModel):
     completed_at: datetime = Field(default_factory=utcnow)
     metadata: dict[str, Any] = Field(default_factory=dict)
     source_client: str | None = None  # dari job schema 3 (audit)
+    # Eskalasi (13.3): diisi bila hasil dikerjakan rute cloud setelah rute lokal gagal; None di job biasa.
+    escalated_from: str | None = None
+    escalate_reason: str | None = None
+    local_attempts: int | None = None
 
 
 class ResultRef(BaseModel):
@@ -208,6 +232,11 @@ class JobState(BaseModel):
     result: JobResult | None = None
     result_stored: bool = False
     result_ref: ResultRef | None = None  # hasil besar: dibaca ulang dari sink saat replay
+    # Eskalasi (13.3; ditulis 13.4/13.6): asal & tujuan hand-off lokal → cloud. None = tidak dieskalasi.
+    escalated_from: str | None = None
+    escalated_to: str | None = None
+    escalate_reason: str | None = None
+    local_attempts: int | None = None
 
     @field_validator("status", mode="before")
     @classmethod
@@ -239,3 +268,6 @@ class DeadLetter(BaseModel):
     stream_sequence: int | None
     original_payload: str
     failed_at: datetime = Field(default_factory=utcnow)
+    escalated_from: str | None = None  # eskalasi (13.3): None di job biasa
+    escalate_reason: str | None = None
+    local_attempts: int | None = None

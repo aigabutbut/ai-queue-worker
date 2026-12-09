@@ -38,6 +38,12 @@ dengan HTTP 403. Sensitive tidak mengubah payload sama sekali, jadi tetap kompat
 Normal hanya untuk data yang bukan data pribadi (bukan e-mail, data pengguna, atau rahasia). Credential dengan key
 klien yang diizinkan memakai kind cloud diatur di gateway (`GATEWAY_CLIENTS_JSON`).
 
+### Escalate on Fail (0.3.1)
+Muncul bila Data Class = **Normal** (operasi chat saja). Hidup = job dikirim dengan `routing.escalate_on_fail`, jadi
+model lokal boleh menyerahkan job ke rute cloud cadangannya bila gagal (rute dengan `escalate` di gateway; lihat
+`GET /v1/routes`). Mati (bawaan) = payload tidak berubah. Butuh gateway/worker ai-queue-worker yang mengenal schema 3
+eskalasi; gateway lama menolak field `routing` dengan HTTP 400.
+
 ### Embedding (0.2.0)
 Isi **Texts** dengan satu teks per baris, atau array JSON berisi string lewat expression, misalnya
 `={{ $json.chunks }}`. Baris kosong dibuang, dan maksimal 256 teks per job (gateway bisa membatasi lebih kecil

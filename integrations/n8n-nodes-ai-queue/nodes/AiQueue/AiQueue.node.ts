@@ -18,6 +18,7 @@ import {
 	type GatewayResponse,
 	JOB_ID_PATTERN,
 	applyDataClass,
+	applyEscalation,
 	applyKind,
 	generateJobId,
 	isTerminal,
@@ -107,6 +108,15 @@ const jobFields: INodeProperties[] = [
 		displayOptions: { show: { operation: [...JOB_OPS, 'embed'] } },
 		description:
 			'Cloud routes (provider cloud) only accept jobs marked Normal. Keep Sensitive for e-mail, customer data or anything private.',
+	},
+	{
+		displayName: 'Escalate on Fail',
+		name: 'escalateOnFail',
+		type: 'boolean',
+		default: false,
+		displayOptions: { show: { operation: JOB_OPS, dataClass: ['normal'] } },
+		description:
+			'Whether the local model may hand the job to its cloud fallback route when it fails (needs a route with "escalate" on the gateway). Off = the job stays local.',
 	},
 	{
 		displayName: 'Texts',
@@ -394,11 +404,13 @@ function metadataFrom(ctx: IExecuteFunctions, i: number, options: IDataObject): 
 	};
 }
 
-/** `kind` dan `data_class` dari UI; kosong/sensitive = payload tidak berubah (kompatibel dengan gateway V2). */
-function withKind(ctx: IExecuteFunctions, i: number, job: Job): Job {
+/** `kind`, `data_class` dan `routing` (eskalasi) dari UI; kosong/sensitive = payload tidak berubah (kompatibel dengan gateway V2). */
+function withKind(ctx: IExecuteFunctions, i: number, job: Job, chat = true): Job {
 	try {
 		const routed = applyKind(job, ctx.getNodeParameter('kind', i, ''));
-		return applyDataClass(routed, ctx.getNodeParameter('dataClass', i, 'sensitive'));
+		const classed = applyDataClass(routed, ctx.getNodeParameter('dataClass', i, 'sensitive'));
+		if (!chat) return classed; // eskalasi hanya untuk job chat
+		return applyEscalation(classed, ctx.getNodeParameter('escalateOnFail', i, false));
 	} catch (error) {
 		throw new NodeOperationError(ctx.getNode(), (error as Error).message, { itemIndex: i });
 	}
@@ -414,7 +426,7 @@ function buildEmbeddingJob(ctx: IExecuteFunctions, i: number, options: IDataObje
 	const job: Job = { job_id: jobIdFrom(ctx, i, options), task: 'embedding', input };
 	if (options.model) job.model = options.model;
 	job.metadata = metadataFrom(ctx, i, options);
-	return withKind(ctx, i, job);
+	return withKind(ctx, i, job, false);
 }
 
 function buildJob(ctx: IExecuteFunctions, i: number, options: IDataObject): Job {
