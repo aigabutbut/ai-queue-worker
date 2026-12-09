@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     # Registry instance (keunikan WORKER_ID + observabilitas). Lease = 3 × interval.
     nats_registry_bucket: str = "AI_WORKERS"
     registry_interval: float = Field(default=15.0, ge=0.5, le=300)
+    # Cancel job (V4 8b, ADR 0001 §5). Gateway: DELETE /v1/jobs/{id}; worker: dengar sinyal cepat.
+    # Tanpa ini worker tetap membaca status `cancelled` dan `cancel_requested` (pembaca dulu).
+    cancel_enabled: bool = False
+    nats_cancel_subject: str = "ai.control.cancel"
+    cancel_slot_grace: float = Field(default=30.0, ge=0, le=600)  # tunggu backend berhenti sebelum slot dilepas
     # Event job `ai.events.job.<status>` (V4 8a-2, ADR 0001 §2). Mati = perilaku V3. Best-effort.
     events_enabled: bool = False
     events_create_stream: bool = False  # buat stream AI_EVENTS saat start bila belum ada

@@ -144,13 +144,13 @@ async def test_renew_losing_cas_fences_job_once(make_harness, tmp_path):
 
 async def test_unknown_status_is_left_alone(make_harness, settings):
     h = make_harness()
-    await h.kv.create("job-1", b'{"status": "cancelled", "worker_id": "future"}')
+    await h.kv.create("job-1", b'{"status": "paused", "worker_id": "future"}')
     msg = FakeMsg(job())
     await h.processor.handle(msg)
 
     assert msg.actions == [("nak", settings.nats_nak_delay_max)]
     assert h.llm.calls == 0
-    assert (await h.kv.get("job-1")).value == b'{"status": "cancelled", "worker_id": "future"}'
+    assert (await h.kv.get("job-1")).value == b'{"status": "paused", "worker_id": "future"}'
 
 
 async def test_active_lease_delay_follows_remaining_lease(make_harness, tmp_path):
@@ -204,7 +204,7 @@ def test_lease_shorter_than_two_heartbeats_is_rejected():
 
 
 def test_unknown_status_parses_as_raw_string():
-    st = JobState.model_validate_json(b'{"status": "cancelled", "worker_id": "x"}')
-    assert st.status == "cancelled" and not st.status_known
+    st = JobState.model_validate_json(b'{"status": "paused", "worker_id": "x"}')
+    assert st.status == "paused" and not st.status_known
     assert JobState.model_validate_json(b'{"status": "completed", "worker_id": "x"}').status is JobStatus.COMPLETED
     assert JobState(status=JobStatus.PROCESSING, worker_id="x").status_known

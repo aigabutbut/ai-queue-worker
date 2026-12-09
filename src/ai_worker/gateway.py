@@ -28,6 +28,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import signal
 import sys
 import time
@@ -38,11 +39,13 @@ import nats.errors
 from aiohttp import web
 from pydantic import ValidationError
 
+from .cancel import request_cancel
 from .clients import ANONYMOUS_CLIENT
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
 from .models import (
+    JOB_ID_PATTERN,
     V2_FIELDS,
     V3_FIELDS,
     WORKER_ONLY_FIELDS,
@@ -61,7 +64,7 @@ from .state import JobStateStore
 
 log = logging.getLogger("ai_worker.gateway")
 
-TERMINAL = (JobStatus.COMPLETED, JobStatus.FAILED)
+TERMINAL = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 # Kegagalan sementara NATS (restart, reconnect) — termasuk nats.errors.TimeoutError.
 NATS_ERRORS = (TimeoutError, nats.errors.Error)
 POLL_INTERVAL = 0.5
@@ -85,15 +88,18 @@ def job_view(job_id: str, state: JobState | None, loaded: JobResult | None = Non
     }
     if state.result_ref is not None:
         view["result_ref"] = state.result_ref.model_dump(mode="json")
+    if state.cancel_requested is not None:
+        view["cancel_requested"] = state.cancel_requested.model_dump(mode="json")
     return view
 
 
 class Gateway:
     def __init__(self, settings: Settings, store: JobStateStore, js: JetStreamPublisher,
-                 health: Any = None) -> None:
+                 health: Any = None, nc: Any = None) -> None:
         self.s = settings
         self.store = store
         self.js = js
+        self._nc = nc  # core NATS untuk sinyal cancel (bukan JetStream: sinyal boleh hilang)
         self._health = health  # callable -> bool (koneksi NATS)
         self._quota: CloudQuotaStore | None = None  # dibuat malas: bucket dibuat worker cloud
         # Di-set saat gateway dimatikan: long-poll segera dijawab dengan status terakhir.
@@ -106,6 +112,7 @@ class Gateway:
         app.router.add_get("/healthz", self.healthz)
         app.router.add_post("/v1/jobs", self.submit)
         app.router.add_get("/v1/jobs/{job_id}", self.get_job)
+        app.router.add_delete("/v1/jobs/{job_id}", self.cancel)
         app.router.add_get("/v1/routes", self.routes)
         return app
 
@@ -287,6 +294,37 @@ class Gateway:
              "ulangi request dengan job_id yang sama"},
             status=503, headers={"Retry-After": "5"})
 
+    async def cancel(self, request: web.Request) -> web.Response:
+        """DELETE /v1/jobs/{id}[?reason=..&wait=..] (V4 8b, ADR 0001 §5).
+
+        200 = sudah `cancelled`; 202 = pemilik masih menghentikan job (poll / `wait`); 409 = sudah selesai/gagal.
+        """
+        if not self.s.cancel_enabled:
+            return web.json_response({"error": "cancel job dinonaktifkan (CANCEL_ENABLED=false)",
+                                      "reason": "cancel_disabled"}, status=403)
+        job_id = request.match_info["job_id"]
+        if not re.fullmatch(JOB_ID_PATTERN, job_id):
+            return web.json_response({"error": "job_id tidak valid"}, status=400)
+        wait = self._wait_param(request)
+        reason = (request.query.get("reason") or "dibatalkan lewat gateway").strip()[:200]
+        client = request.get(CLIENT_KEY, ANONYMOUS_CLIENT)
+        try:
+            out = await request_cancel(self.store, job_id, reason=reason, by=client)
+        except NATS_ERRORS as exc:
+            log.warning("NATS tidak tersedia saat cancel", extra={"job_id": job_id, "error": repr(exc)})
+            return self._unavailable(job_id, "cancel belum tentu tercatat")
+        log.info("cancel job diminta", extra={"job_id": job_id, "client": client, "outcome": out.outcome,
+                                              "reason": reason})  # log audit aksi tulis
+        if out.signal:
+            payload = json.dumps({"job_id": job_id, "reason": reason}).encode()
+            try:
+                await (self._nc or self.js).publish(self.s.nats_cancel_subject, payload)
+            except Exception as exc:  # sinyal boleh hilang: worker tetap menemukannya di renew berikutnya
+                log.warning("sinyal cancel gagal terkirim", extra={"job_id": job_id, "error": repr(exc)})
+        if out.outcome == "conflict":
+            return web.json_response(job_view(job_id, out.state), status=409)
+        return await self._respond(job_id, wait if out.outcome == "cancelling" else 0.0)
+
     async def get_job(self, request: web.Request) -> web.Response:
         job_id = request.match_info["job_id"]
         return await self._respond(job_id, self._wait_param(request), unknown_status=404)
@@ -348,7 +386,7 @@ async def serve(settings: Settings) -> None:
             loop.add_signal_handler(sig, stop.set)
 
     nc, js, kv = await _connect(settings, stop)
-    gw = Gateway(settings, JobStateStore(kv), js, health=lambda: nc.is_connected)
+    gw = Gateway(settings, JobStateStore(kv), js, health=lambda: nc.is_connected, nc=nc)
     runner = web.AppRunner(gw.app(), access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, settings.gateway_host, settings.gateway_port)

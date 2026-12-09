@@ -252,7 +252,7 @@ async def test_e10_late_heartbeat_does_not_rewrite_processing(make_harness, tmp_
         return await orig(msg, job_, lease, attempts, reason)
     h.processor._hand_off = spy
     await h.processor.handle(FakeMsg(esc_job()))
-    await h.processor._renew(seen["lease"])  # detak heartbeat terlambat
+    await h.processor._renew({"lease": seen["lease"], "cancel_reason": None})  # detak heartbeat terlambat
     state, _ = await h.store.get("job-1")
     assert state.status == JobStatus.QUEUED and state.escalated_from == "general"
     assert not state.lease_active()

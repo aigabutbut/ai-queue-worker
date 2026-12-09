@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 log = logging.getLogger(__name__)
 
-EventStatus = Literal["started", "completed", "failed", "retry", "escalated"]
+EventStatus = Literal["started", "completed", "failed", "retry", "escalated", "cancelled"]
 Source = Literal["ai_worker", "agent_runner"]
 
 EVENTS_STREAM_SUBJECTS = ["ai.events.>"]

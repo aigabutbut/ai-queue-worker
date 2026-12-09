@@ -278,6 +278,19 @@ class LlamaClient:
             return None
         return len(data) if isinstance(data, list) and data else None
 
+    async def processing_slots(self) -> int | None:
+        """Jumlah slot llama.cpp yang sedang `is_processing` (`GET /slots`). None = tidak terbaca."""
+        try:
+            resp = await self._client.get("/slots", timeout=self._s.llm_connect_timeout)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        return sum(1 for slot in data if isinstance(slot, dict) and slot.get("is_processing"))
+
     async def health_check(self) -> bool:
         """`GET LLM_HEALTH_PATH` → 200 jika backend siap (llama.cpp `/health`: 503 saat loading)."""
         try:

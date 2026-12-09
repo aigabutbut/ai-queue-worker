@@ -34,6 +34,7 @@ from .errors import (
     CloudQuotaExhaustedError,
     EscalationDueError,
     InvalidJobError,
+    JobCancelledError,
     JobTimeoutError,
     LengthExhaustedError,
     LLMQueueTimeoutError,
@@ -92,6 +93,7 @@ class JobLease:
     state: JobState  # state `processing` terakhir yang ditulis (dasar renew)
     revision: int
     fenced: bool = False  # True = revisi sudah berubah oleh pihak lain; jangan tulis apa pun lagi
+    cancel_reason: str | None = None  # diisi saat KV menunjukkan `cancel_requested` untuk klaim ini (8b)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -135,6 +137,7 @@ class JobProcessor:
         self._handoff_js = handoff_js  # JetStream untuk publish hand-off eskalasi (13.4)
         self._active_jobs: set[str] = set()
         self._events = events or EventPublisher.disabled()
+        self._running: dict[str, dict[str, Any]] = {}  # job_id → ctx handle (untuk sinyal cancel)
 
     @property
     def worker_id(self) -> str:
@@ -157,12 +160,25 @@ class JobProcessor:
         delivery_count, stream_seq = _delivery_info(msg)
         token = bind(delivery_count=delivery_count, stream_seq=stream_seq)
         metrics.ACTIVE_JOBS.inc()
-        ctx: dict[str, Any] = {"job_id": None, "lease": None, "attempts": 0, "timeouts": 0, "slot": slot}
+        ctx: dict[str, Any] = {"job_id": None, "lease": None, "attempts": 0, "timeouts": 0, "slot": slot,
+                               "job": None, "task": None, "cancel_reason": None}
         extra = [lambda: self._slots.renew(slot)] if slot is not None and self._slots is not None else None
         try:
-            async with Heartbeat(msg, self._s.heartbeat_interval, on_beat=lambda: self._renew(ctx["lease"]),
+            async with Heartbeat(msg, self._s.heartbeat_interval, on_beat=lambda: self._renew(ctx),
                                  extra_beats=extra):
-                await self._process(msg, delivery_count, stream_seq, ctx)
+                # Task terpisah: cancel atas permintaan membatalkan task ini saja; shutdown membatalkan handle
+                # (dan task ini ikut batal), sehingga keduanya bisa dibedakan lewat `cancelling()`.
+                inner = asyncio.create_task(self._process(msg, delivery_count, stream_seq, ctx))
+                ctx["task"] = inner
+                try:
+                    await inner
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if ctx["cancel_reason"] is not None and not (current and current.cancelling()):
+                        raise JobCancelledError(ctx["cancel_reason"]) from None
+                    raise
+        except JobCancelledError as exc:
+            await self._finish_cancel(msg, ctx, exc.reason)
         except asyncio.CancelledError:
             log.warning("pemrosesan dibatalkan (shutdown), job dikembalikan ke antrean")
             await self._on_cancel(msg, ctx)
@@ -173,6 +189,8 @@ class JobProcessor:
         finally:
             if ctx["job_id"]:
                 self._active_jobs.discard(ctx["job_id"])
+                if self._running.get(ctx["job_id"]) is ctx:
+                    del self._running[ctx["job_id"]]
             if slot is not None and self._slots is not None:
                 await self._slots.release(slot)
             metrics.ACTIVE_JOBS.dec()
@@ -222,7 +240,9 @@ class JobProcessor:
             await msg.nak(delay=self._s.nats_nak_delay_base)
             return
         ctx["job_id"] = job.job_id
+        ctx["job"] = job
         self._active_jobs.add(job.job_id)
+        self._running[job.job_id] = ctx
 
         # 2. Idempotency.
         state, revision = await self._store.get(job.job_id)
@@ -242,6 +262,11 @@ class JobProcessor:
                 await msg.ack()
                 metrics.JOBS_PROCESSED.labels("duplicate").inc()
                 return
+            if state.status == JobStatus.CANCELLED:
+                log.info("job sudah dibatalkan, ack tanpa proses")
+                await msg.ack()
+                metrics.JOBS_PROCESSED.labels("cancelled_skip").inc()
+                return
             now = self._clock()
             if state.lease_active(now) and state.worker_id != self.worker_id:
                 # Tunggu kira-kira sampai lease habis: pemilik yang hidup memperpanjangnya, pemilik yang mati
@@ -250,6 +275,23 @@ class JobProcessor:
                 log.info("job sedang diklaim worker lain", extra={"owner": state.worker_id, "retry_in_s": delay})
                 await msg.nak(delay=delay)
                 return
+
+        if state is not None and state.status == JobStatus.PROCESSING and state.cancel_requested is not None:
+            # Pemilik lama mati setelah cancel diminta: selesaikan cancel-nya, jangan jalankan job.
+            done = state.model_copy(update={"status": JobStatus.CANCELLED, "worker_id": self.worker_id,
+                                            "lease_until": 0.0, "updated_at": utcnow(),
+                                            "error": f"cancelled: {state.cancel_requested.reason}"[:1000]})
+            try:
+                await self._store.claim(job.job_id, done, revision)
+            except ClaimConflictError:
+                await msg.nak(delay=self._s.nak_delay(1))
+                return
+            log.info("cancel dari pemilik yang mati diselesaikan, ack tanpa proses")
+            await msg.ack()
+            metrics.JOBS_PROCESSED.labels("cancelled").inc()
+            await self._events.emit("cancelled", job_id=job.job_id, attempt=state.attempts, kind=self._kind(job),
+                                    reason=state.cancel_requested.reason)
+            return
 
         attempts = (state.attempts if state else 0) + 1
         timeouts = state.timeouts if state else 0
@@ -505,6 +547,8 @@ class JobProcessor:
             try:
                 lease.revision = await self._store.update(job.job_id, queued, lease.revision)
             except ClaimConflictError:
+                if await self._detect_cancel(lease):
+                    raise JobCancelledError(lease.cancel_reason or "-") from None
                 self._mark_fenced(lease, "handoff")
                 await msg.nak(delay=None)
                 return True
@@ -593,6 +637,7 @@ class JobProcessor:
     async def _write_fenced(self, lease: JobLease, state: JobState, stage: str) -> bool:
         """Tulis `state` dengan CAS terhadap revisi milik worker ini. False = kepemilikan sudah hilang.
 
+        Revisi yang berubah karena `cancel_requested` (8b) bukan kehilangan kepemilikan: JobCancelledError.
         Error lain (NATS putus, dsb.) diteruskan ke pemanggil.
         """
         async with lease.lock:
@@ -601,9 +646,95 @@ class JobProcessor:
             try:
                 lease.revision = await self._store.update(lease.job_id, state, lease.revision)
             except ClaimConflictError:
+                if await self._detect_cancel(lease):
+                    raise JobCancelledError(lease.cancel_reason or "-") from None
                 self._mark_fenced(lease, stage)
                 return False
             return True
+
+    async def _detect_cancel(self, lease: JobLease) -> bool:
+        """Baca ulang KV (pemanggil memegang lease.lock). True = cancel diminta untuk klaim ini; revisi diadopsi
+        agar worker ini bisa menulis `cancelled`. Gagal baca = bukan cancel (jalur lama: dipagari)."""
+        try:
+            state, rev = await self._store.get(lease.job_id)
+        except Exception as exc:
+            log.warning("gagal membaca KV saat memeriksa cancel", extra={"error": repr(exc)})
+            return False
+        if state is None or rev is None:
+            return False
+        ours = (state.status == JobStatus.PROCESSING and state.worker_id == self.worker_id
+                and state.attempts == lease.state.attempts and state.cancel_requested is not None)
+        if not ours and state.status != JobStatus.CANCELLED:
+            return False
+        lease.revision = rev
+        if ours:
+            lease.state = state
+        reason = state.cancel_requested.reason if state.cancel_requested else "cancelled"
+        lease.cancel_reason = reason
+        return True
+
+    async def check_cancel(self, job_id: str) -> None:
+        """Sinyal `ai.control.cancel` (boleh hilang/palsu): periksa KV; hentikan job hanya bila KV memintanya."""
+        ctx = self._running.get(job_id)
+        lease = ctx["lease"] if ctx else None
+        if ctx is None or lease is None or lease.cancel_reason is not None:
+            return
+        async with lease.lock:
+            if lease.fenced or not await self._detect_cancel(lease):
+                return
+        self._trigger_cancel(ctx)
+
+    def _trigger_cancel(self, ctx: dict[str, Any]) -> None:
+        lease: JobLease = ctx["lease"]
+        if ctx["cancel_reason"] is not None:
+            return
+        ctx["cancel_reason"] = lease.cancel_reason or "-"
+        log.info("cancel diminta, inference dihentikan", extra={"reason": ctx["cancel_reason"]})
+        task = ctx.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _finish_cancel(self, msg: JsMsg, ctx: dict[str, Any], reason: str) -> None:
+        """Cancel atas permintaan: KV `cancelled` (CAS revisi milik klaim ini) → term, TANPA nak dan TANPA DLQ
+        (pengecualian disengaja dari "DLQ sebelum term", ADR 0001 §5). Slot backend ditahan sampai backend
+        berhenti (`/slots`) atau CANCEL_SLOT_GRACE, kecuali LLM_CANCEL_VERIFIED."""
+        lease: JobLease | None = ctx["lease"]
+        job: JobRequest | None = ctx["job"]
+        if lease is not None:
+            done = JobState(status=JobStatus.CANCELLED, worker_id=self.worker_id, attempts=ctx["attempts"],
+                            timeouts=ctx["timeouts"], error=f"cancelled: {reason}"[:1000],
+                            cancel_requested=lease.state.cancel_requested)
+            async with lease.lock:
+                try:
+                    lease.revision = await self._store.update(lease.job_id, done, lease.revision)
+                except Exception as exc:  # lease kedaluwarsa sendiri; pembatal berikutnya menyelesaikannya
+                    log.warning("gagal menulis status cancelled", extra={"error": repr(exc)})
+                lease.fenced = True  # heartbeat tidak boleh menulis PROCESSING lagi
+        try:
+            await msg.term()
+        except Exception as exc:
+            log.warning("term gagal setelah cancel", extra={"error": repr(exc)})
+        metrics.JOBS_PROCESSED.labels("cancelled").inc()
+        log.info("job dibatalkan", extra={"reason": reason})
+        await self._events.emit("cancelled", job_id=ctx["job_id"], attempt=ctx["attempts"], kind=self._kind(job),
+                                reason=reason)
+        if ctx["slot"] is not None and not self._s.llm_cancel_verified:
+            await self._wait_backend_idle()
+
+    async def _wait_backend_idle(self, poll: float = 1.0) -> None:
+        """Tunggu sampai backend tidak memproses apa pun (`GET /slots`) atau CANCEL_SLOT_GRACE habis."""
+        deadline = time.monotonic() + self._s.cancel_slot_grace
+        probe = getattr(self._llm, "processing_slots", None)
+        while time.monotonic() < deadline:
+            busy = None
+            if probe is not None:
+                try:
+                    busy = await probe()
+                except Exception:
+                    busy = None
+            if busy == 0:
+                return
+            await asyncio.sleep(min(poll, max(0.0, deadline - time.monotonic())))
 
     def _mark_fenced(self, lease: JobLease, stage: str) -> None:
         lease.fenced = True
@@ -611,15 +742,19 @@ class JobProcessor:
         log.warning("kepemilikan job hilang (revisi KV berubah), tulis status & hasil dibuang",
                     extra={"stage": stage})
 
-    async def _renew(self, lease: JobLease | None) -> None:
-        """Dipanggil heartbeat: perpanjang `lease_until` (CAS). NATS putus → dicoba lagi detak berikutnya."""
-        if lease is None or lease.fenced:
+    async def _renew(self, ctx: dict[str, Any]) -> None:
+        """Dipanggil heartbeat: perpanjang `lease_until` (CAS). NATS putus → dicoba lagi detak berikutnya.
+        Revisi berubah karena `cancel_requested` → hentikan job (8b)."""
+        lease: JobLease | None = ctx["lease"]
+        if lease is None or lease.fenced or ctx["cancel_reason"] is not None:
             return
         renewed = lease.state.model_copy(update={"lease_until": self._clock() + self._s.lease_seconds,
                                                  "updated_at": utcnow()})
         try:
             if await self._write_fenced(lease, renewed, "renew"):
                 lease.state = renewed
+        except JobCancelledError:
+            self._trigger_cancel(ctx)
         except Exception as exc:
             log.warning("gagal memperpanjang lease KV, dicoba lagi", extra={"error": repr(exc)})
 
@@ -634,6 +769,8 @@ class JobProcessor:
                 JobState(status=JobStatus.RETRY_WAIT, worker_id=self.worker_id, attempts=max(0, attempts),
                          timeouts=timeouts, error=error[:1000]),
                 "retry_wait")
+        except JobCancelledError:
+            raise
         except Exception as exc:  # lease akan kedaluwarsa sendiri
             log.warning("gagal melepas lease KV", extra={"error": repr(exc)})
             return True
@@ -672,7 +809,10 @@ class JobProcessor:
                               error=f"{reason}: {error}"[:1000])
             try:
                 # Pagar gagal di sini tetap di-term: DLQ sudah terbit (sama seperti v1).
-                await self._write_fenced(lease, failed, "failed")
+                try:
+                    await self._write_fenced(lease, failed, "failed")
+                except JobCancelledError:  # cancel kalah oleh kegagalan yang sudah ke DLQ: tetap FAILED
+                    await self._write_fenced(lease, failed, "failed")
             except Exception as exc:  # DLQ sudah aman; status KV hanya optimisasi
                 log.warning("gagal menulis status failed ke KV", extra={"error": repr(exc)})
         else:

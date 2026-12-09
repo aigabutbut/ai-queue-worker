@@ -574,7 +574,8 @@ diisi) dan membaca status/hasil dari KV `AI_JOB_STATE`.
 | Endpoint | Fungsi |
 |---|---|
 | `POST /v1/jobs[?wait=<detik>]` | Kirim job (schema sama dengan pesan NATS; `job_id` opsional, dibuat otomatis). `wait>0` → tunggu hasil: 200 bila selesai, 202 bila belum |
-| `GET /v1/jobs/{job_id}[?wait=<detik>]` | Status + hasil (`queued` / `processing` / `retry_wait` / `completed` / `failed`), 404 bila tidak dikenal |
+| `GET /v1/jobs/{job_id}[?wait=<detik>]` | Status + hasil (`queued` / `processing` / `retry_wait` / `completed` / `failed` / `cancelled`), 404 bila tidak dikenal |
+| `DELETE /v1/jobs/{job_id}[?reason=..&wait=<detik>]` | Cancel job (butuh `CANCEL_ENABLED=true`, lihat di bawah): 200 `cancelled`, 202 masih dihentikan worker, 409 sudah selesai/gagal, 403 `cancel_disabled` |
 | `GET /v1/routes` | Daftar rute (`kind`, subject, `backend_id`, task, `provider`, `data_class`) dan `default_kind`; `routing: false` bila tabel rute kosong |
 | `GET /healthz` | Koneksi NATS (tanpa auth) |
 
@@ -585,6 +586,19 @@ diisi) dan membaca status/hasil dari KV `AI_JOB_STATE`.
   inference ulang. Di n8n pakai `job_id: 'n8n-' + $execution.id` agar retry node aman.
 - `wait` dibatasi `GATEWAY_MAX_WAIT` (default 600 detik). Set timeout node HTTP Request sedikit di atas
   nilai `wait`.
+
+**Cancel job** (V4, [ADR 0001](docs/adr/0001-control-plane.md) §5): sumber kebenaran = KV. Job yang menunggu
+(`queued`/`retry_wait`, atau belum dikenal → tombstone) langsung `cancelled` dan di-ack worker tanpa diproses. Job
+yang sedang diproses hanya diberi `cancel_requested`, lalu gateway mengirim sinyal `ai.control.cancel`; worker
+pemilik menghentikan inference (segera lewat sinyal, paling lambat di renew lease berikutnya ±`NATS_ACK_WAIT`/4),
+menulis `cancelled`, dan `term` **tanpa DLQ**. Job yang sudah `completed`/`failed` tidak bisa dibatalkan (409).
+Pembatal dicatat di `cancel_requested.by` (nama klien gateway) dan di log.
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `CANCEL_ENABLED` | `false` | gateway menerima `DELETE`; worker mendengar sinyal. Aktifkan setelah SEMUA stack v3.8.0 |
+| `CANCEL_SLOT_GRACE` | `30` | detik menunggu backend berhenti sebelum slot dilepas (diabaikan bila `LLM_CANCEL_VERIFIED=true`) |
+| `NATS_CANCEL_SUBJECT` | `ai.control.cancel` | subject sinyal (core NATS) |
 
 **Community node n8n:** [integrations/n8n-nodes-ai-queue](integrations/n8n-nodes-ai-queue/README.md) menyediakan
 node **AI Queue** (Run / Submit / Get) dan credential **AI Queue API**, termasuk penanganan long-poll, 503,
@@ -685,7 +699,7 @@ src/ai_worker/
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
 | **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
-| **V4** | 🚧 dikerjakan (8a: lease + event job, [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
+| **V4** | 🚧 dikerjakan (8a lease + event job v3.7; 8b cancel job v3.8; [ADR 0001](docs/adr/0001-control-plane.md)) | Event job + helper lease bersama (`ai_common.lease`) → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Lapisan orkestrasi terpisah di atas NATS (Agent Lifecycle Controller): alur multi-langkah (Architect → Builder → QA → Security → review manusia) dengan pelaksana pluggable (worker, agent-runner, n8n, harness agen lain). **Berdampingan dengan n8n, tidak menggantikannya.** Hanya pola orkestrasi yang sudah teruji (Temporal/Conductor/Argo). |
 
 Riwayat rilis:

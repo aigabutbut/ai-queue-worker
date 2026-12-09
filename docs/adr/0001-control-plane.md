@@ -98,6 +98,24 @@ langkah operasional berizin (aktifkan `allow_msg_ttl` dulu, baru worker mengirim
 - Job yang sudah di-hand-off: status KV menentukan; worker cloud yang memegang lease yang membatalkan.
 - Cancel job `completed`/`failed` = no-op (`DELETE /v1/jobs/{id}` → 409).
 
+**Implementasi 8b-1 (v3.8.0, ai-queue-worker):**
+- `ai_worker.cancel.request_cancel` (dipakai gateway, nanti Supervisor/ALC): key belum ada → tombstone `cancelled`;
+  `queued`/`retry_wait`/`processing` dengan lease kedaluwarsa → langsung `cancelled`; `processing` hidup → hanya
+  isi `cancel_requested` (permintaan pertama berlaku) + sinyal; selain itu `conflict`. Setiap tulis CAS, baca ulang
+  bila kalah (maks. 5×).
+- Worker: konflik CAS di renew/commit/hand-off dibaca ulang; bila KV berisi `cancel_requested` untuk klaim ini
+  (worker & attempt sama) atau sudah `cancelled`, revisi diadopsi dan job dihentikan (bukan "dipagari").
+  Inference berjalan di task terpisah sehingga cancel atas permintaan (task itu saja) dibedakan dari shutdown
+  (`Task.cancelling()` pada handle) — shutdown tetap `nak` seperti v1.
+- Rollout "pembaca dulu" lewat flag: semua image v3.8.0 membaca `cancelled`/`cancel_requested`; penulis (gateway
+  `DELETE`) dan pendengar sinyal baru aktif dengan `CANCEL_ENABLED=true` setelah semua stack ter-update.
+- Slot: dilepas segera bila `LLM_CANCEL_VERIFIED=true` (backend terbukti berhenti saat klien putus); selain itu
+  tunggu `GET /slots` tanpa slot `is_processing` atau `CANCEL_SLOT_GRACE`. Catatan: `/slots` tidak bisa memetakan
+  request ke slot, jadi pada backend yang ramai worker menunggu grace penuh (aman, sedikit boros kapasitas).
+- Event `cancelled`. Hasil yang dikirim ke sink sebelum cancel menang (hasil besar, sink lebih dulu dari KV) bisa
+  tetap terbit di `jobs.ai.completed` walau status akhirnya `cancelled` (at-least-once, diterima).
+- agent-runner menyusul di 8b-2.
+
 ### 6. Auth HTTP service V4 (kontrak untuk Langkah 9/10)
 
 - **Rujukan:** RFC 6750 (Bearer token), OWASP (perbandingan secret constant-time, log audit untuk aksi tulis).

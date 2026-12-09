@@ -97,7 +97,7 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
     await ensure_events_stream(admin.jetstream())
     await admin.close()
     common = {"ROUTES_JSON": json.dumps(ROUTES), "BACKEND_ID": "b1", "SLOT_POOL_ENABLED": "true",
-              "LLM_CANCEL_VERIFIED": "true", "EVENTS_ENABLED": "true",
+              "LLM_CANCEL_VERIFIED": "true", "EVENTS_ENABLED": "true", "CANCEL_ENABLED": "true",
               "KV_MAX_RESULT_BYTES": "1024"}  # hasil besar → stream, dibaca gateway lewat MSG.GET
     procs["worker"] = stack.start_worker("auth-worker", WORKER_ID="auth-general", **common, **login("worker"))
     procs["route"] = stack.start_worker(
@@ -240,6 +240,35 @@ async def test_cloud_quota_and_escalation_with_own_users(stack: AuthStack, servi
     await nc.close()
 
 
+async def test_cancel_inflight_job_with_own_users(stack: AuthStack, services) -> None:
+    """V4 8b: DELETE saat inference lambat → `cancelled` cepat (sinyal), tanpa DLQ/redelivery/pelanggaran izin."""
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs",
+                                           {"job_id": "auth-cancel-1", "prompt": "SLOW:15"})
+    assert status == 202, body
+
+    async def processing() -> bool:
+        _, b = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/auth-cancel-1")
+        return b.get("status") == "processing"
+    for _ in range(40):
+        if await processing():
+            break
+        await asyncio.sleep(0.25)
+    else:
+        pytest.fail(f"job tidak pernah processing: {services['worker'].log}")
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    status, body = await asyncio.to_thread(stack.gateway, "DELETE", "/v1/jobs/auth-cancel-1?reason=e2e&wait=10")
+    assert status == 200 and body["status"] == "cancelled", (body, services["worker"].log)
+    assert loop.time() - t0 < 6, "sinyal cepat harus menghentikan job sebelum inference 15 dtk selesai"
+    assert body["cancel_requested"]["reason"] == "e2e"
+    await asyncio.sleep(3)  # tidak ada redelivery yang memproses ulang job
+    _, body = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/auth-cancel-1")
+    assert body["status"] == "cancelled" and body["result"] is None, body
+    status, body = await asyncio.to_thread(stack.gateway, "DELETE", "/v1/jobs/auth-chat-1")
+    assert status == 409 and body["status"] == "completed", body
+    assert stack.violations() == [], "\n".join(stack.violations())
+
+
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
     cases = [  # (user, subject yang tidak boleh di-publish)
         ("gateway", "jobs.ai.completed"), ("gateway", "jobs.ai.dlq"), ("gateway", "jobs.agent.run"),
@@ -248,7 +277,7 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         ("runner", "jobs.ai.process"), ("runner", "$KV.AI_JOB_STATE.x"), ("runner_gw", "jobs.ai.process"),
         ("runner_gw", "jobs.agent.completed"),
         ("gateway", "ai.events.job.completed"), ("runner_gw", "ai.events.job.completed"),
-        ("worker", "ai.events.other"),
+        ("worker", "ai.events.other"), ("worker", "ai.control.cancel"), ("runner", "ai.control.cancel"),
     ]
     for role, subject in cases:
         errors: list[str] = []
