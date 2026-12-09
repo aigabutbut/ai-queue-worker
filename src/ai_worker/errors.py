@@ -19,6 +19,13 @@ class PermanentJobError(WorkerError):
     """llama.cpp menolak request (HTTP 4xx non-429). Tidak di-retry → DLQ."""
 
 
+class LengthExhaustedError(PermanentJobError):
+    """`max_tokens` habis sebelum model menulis jawaban (isi kosong + finish_reason=length).
+
+    Tanpa eskalasi: gagal permanen seperti sebelumnya. Dengan eskalasi `on: length` (13.4): dioper ke rute cloud.
+    """
+
+
 class TransientLLMError(WorkerError):
     """Kegagalan sementara (timeout, koneksi, 5xx, 429) — boleh di-retry."""
 
@@ -43,3 +50,11 @@ class ClaimConflictError(WorkerError):
 
 class CloudQuotaExhaustedError(WorkerError):
     """Kuota harian rute cloud habis (Langkah 13.5). Tidak di-retry → DLQ `cloud_quota_exhausted`."""
+
+
+class EscalationDueError(WorkerError):
+    """Inference lokal melewati `escalate.after_s` (13.4): sudah dibatalkan, job siap dioper ke rute cloud."""
+
+    def __init__(self, message: str, *, after_s: float) -> None:
+        super().__init__(message)
+        self.after_s = after_s

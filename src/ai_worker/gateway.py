@@ -42,7 +42,17 @@ from .clients import ANONYMOUS_CLIENT
 from .config import Settings
 from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
-from .models import V2_FIELDS, V3_FIELDS, WORKER_ONLY_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
+from .models import (
+    V2_FIELDS,
+    V3_FIELDS,
+    WORKER_ONLY_FIELDS,
+    JobRequest,
+    JobResult,
+    JobState,
+    JobStatus,
+    Routing,
+    parse_job,
+)
 from .natsauth import auth_options
 from .quota import CloudQuotaStore
 from .routes import Route
@@ -176,6 +186,18 @@ class Gateway:
                     f"(job ini: {job.effective_data_class!r})")
         return None
 
+    def _handed_off(self, job: JobRequest, state: JobState | None) -> tuple[str, JobRequest] | None:
+        """(subject cloud, salinan job) bila KV mencatat job ini sudah dioper ke `escalated_to`."""
+        if state is None or not state.escalated_to or self.s.route_table is None:
+            return None
+        target = self.s.route_table.get(state.escalated_to)
+        if target is None or not target.is_cloud:
+            return None
+        return target.subject, job.model_copy(update={
+            "schema_version": 3, "kind": state.escalated_to, "escalated_from": state.escalated_from,
+            "escalate_reason": state.escalate_reason, "local_attempts": state.local_attempts,
+            "routing": Routing(escalate_on_fail=False)})
+
     async def submit(self, request: web.Request) -> web.Response:
         wait = self._wait_param(request)
         raw = await request.read()
@@ -223,10 +245,17 @@ class Gateway:
                 except ClaimConflictError:
                     state, _ = await self.store.get(job.job_id)
             if state is None or state.status == JobStatus.QUEUED:
+                msg_id = f"job-{job.job_id}"
+                handed = self._handed_off(job, state)
+                if handed is not None:
+                    # Job sudah dioper worker lokal ke rute cloud (13.4): kirim ulang ke rute cloud, bukan rute asal,
+                    # agar lokal & cloud tidak berlomba setelah jendela dedup lewat.
+                    subject, job = handed
+                    msg_id = f"handoff-{job.job_id}"
                 # Publish ulang aman: dedup JetStream (Nats-Msg-Id) + idempotency KV di worker.
                 await self.js.publish(subject, job.model_dump_json(exclude_none=True).encode(),
                                       timeout=self.s.nats_publish_timeout,
-                                      headers={"Nats-Msg-Id": f"job-{job.job_id}"})
+                                      headers={"Nats-Msg-Id": msg_id})
                 log.info("job diterima", extra={"job_id": job.job_id, "agent": job.metadata.get("agent"),
                                                 "kind": job.kind, "subject": subject})
         except NATS_ERRORS as exc:

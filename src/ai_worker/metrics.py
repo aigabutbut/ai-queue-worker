@@ -52,6 +52,11 @@ LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukse
 CLOUD_QUOTA_USED = Gauge("ai_cloud_quota_used", "Reservasi kuota cloud hari ini (zona QUOTA_TZ)", ["kind"])
 CLOUD_QUOTA_UNCONSUMED = Gauge("ai_cloud_quota_reserved_unconsumed",
                                "Reservasi kuota cloud hari ini yang belum tercatat memanggil backend", ["kind"])
+# Eskalasi lokal → cloud (Langkah 13.4).
+ESCALATED = Counter("ai_worker_escalated_total", "Job yang dioper worker lokal ke rute cloud", ["from_kind", "to_kind",
+                                                                                         "reason"])
+ESCALATION_SKIPPED = Counter("ai_worker_escalation_skipped_total",
+                             "Eskalasi yang memenuhi syarat tetapi batal (job lanjut perilaku lama)", ["reason"])
 CLOUD_QUOTA_EXHAUSTED = Counter("ai_cloud_quota_exhausted_total", "Job ke DLQ karena kuota cloud harian habis",
                                 ["kind"])
 

@@ -30,8 +30,10 @@ from .dlq import DeadLetterPublisher
 from .errors import (
     ClaimConflictError,
     CloudQuotaExhaustedError,
+    EscalationDueError,
     InvalidJobError,
     JobTimeoutError,
+    LengthExhaustedError,
     LLMQueueTimeoutError,
     PermanentJobError,
     TransientLLMError,
@@ -40,8 +42,20 @@ from .gate import LLMGate
 from .heartbeat import Heartbeat
 from .llm_client import EmbeddingResponse, LLMResponse
 from .log import bind, unbind
-from .models import JOB_ID_PATTERN, DeadLetter, JobRequest, JobResult, JobState, JobStatus, ResultRef, parse_job, utcnow
+from .models import (
+    JOB_ID_PATTERN,
+    DeadLetter,
+    JobRequest,
+    JobResult,
+    JobState,
+    JobStatus,
+    ResultRef,
+    Routing,
+    parse_job,
+    utcnow,
+)
 from .quota import CloudQuotaStore, QuotaUnavailableError
+from .routes import Route
 from .sinks import ResultSink
 from .slots import Slot, SlotPool
 from .state import JobStateStore
@@ -101,6 +115,7 @@ class JobProcessor:
         gate: LLMGate | None = None,
         slot_pool: SlotPool | None = None,
         quota: CloudQuotaStore | None = None,
+        handoff_js: Any = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._s = settings
@@ -114,6 +129,7 @@ class JobProcessor:
         self.gate = gate or LLMGate()
         self._slots = slot_pool
         self._quota = quota
+        self._handoff_js = handoff_js  # JetStream untuk publish hand-off eskalasi (13.4)
         self._active_jobs: set[str] = set()
 
     @property
@@ -247,7 +263,9 @@ class JobProcessor:
         # 3. Inference.
         started = time.monotonic()
         try:
-            response = await self._run_inference(job, local_sem=ctx["slot"] is None)
+            response = await self._infer(msg, job, lease, attempts, local_sem=ctx["slot"] is None)
+            if response is None:
+                return  # dioper ke rute cloud (13.4): pesan asli sudah di-ack / di-nak
         except LLMQueueTimeoutError as exc:
             # Bukan kegagalan job: kapasitas GPU penuh. Attempt tidak dihitung.
             log.warning("slot inference penuh, job ditunda", extra={"error": str(exc)})
@@ -345,8 +363,8 @@ class JobProcessor:
         self._alerter.record_success()
         log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
 
-    async def _run_inference(self, job: JobRequest, *,
-                             local_sem: bool = True) -> LLMResponse | EmbeddingResponse:
+    async def _run_inference(self, job: JobRequest, *, local_sem: bool = True,
+                             escalate_after: float | None = None) -> LLMResponse | EmbeddingResponse:
         """`local_sem=False` (mode slot pool): slot backend sudah dipegang, jangan antre semaphore lokal."""
         queued = time.monotonic()
         if not await self.gate.wait_available(self._s.llm_queue_timeout):
@@ -367,18 +385,130 @@ class JobProcessor:
         metrics.LLM_ACTIVE.inc()
         started = time.monotonic()
         try:
+            # Eskalasi `on: timeout` (13.4): batas lokal = escalate.after_s (< JOB_TIMEOUT, divalidasi saat start).
+            # Habis → task inference dibatalkan (koneksi HTTP ditutup; backend berhenti generate, F8).
+            limit = escalate_after if escalate_after is not None else self._s.job_timeout
             try:
-                async with asyncio.timeout(self._s.job_timeout):
+                async with asyncio.timeout(limit):
                     if job.is_embedding:
                         return await self._llm.embeddings(job)
                     return await self._llm.chat(job)
             except TimeoutError as exc:
+                if escalate_after is not None:
+                    raise EscalationDueError(f"inference lokal melebihi escalate.after_s {escalate_after}s",
+                                             after_s=escalate_after) from exc
                 raise JobTimeoutError(f"inference melebihi JOB_TIMEOUT {self._s.job_timeout}s") from exc
         finally:
             metrics.LLM_LATENCY.observe(time.monotonic() - started)
             metrics.LLM_ACTIVE.dec()
             if local_sem:
                 self._llm_sem.release()
+
+    # ------------------------------------------------------------ eskalasi
+    def _escalation(self, job: JobRequest, reason: str) -> tuple[str, str, Route] | None:
+        """(from_kind, to_kind, rute tujuan) bila job ini boleh dioper karena `reason`; selain itu None."""
+        if self._handoff_js is None or job.routing is None or not job.routing.escalate_on_fail:
+            return None
+        if job.effective_data_class != "normal":
+            return None  # job sensitif tidak pernah ke cloud (juga ditolak parse_job)
+        served, table = self._s.served_kind, self._s.route_table
+        route = table.get(served) if served is not None and table else None
+        if route is None or route.escalate is None or route.is_cloud or reason not in route.escalate.on:
+            return None
+        target = table.get(route.escalate.to_kind)
+        if target is None or not target.is_cloud or not target.subject.startswith("jobs.ai.cloud."):
+            log.error("tujuan eskalasi bukan rute cloud, hand-off dibatalkan",
+                      extra={"to_kind": route.escalate.to_kind})
+            return None
+        return served, route.escalate.to_kind, target
+
+    async def _infer(self, msg: JsMsg, job: JobRequest, lease: JobLease, attempts: int, *,
+                     local_sem: bool) -> LLMResponse | EmbeddingResponse | None:
+        """Inference lokal; None = job sudah dioper ke cloud (atau pesan sudah di-nak karena hand-off gagal).
+
+        Eskalasi yang tidak bisa dijalankan (kuota habis, llama.cpp tidak sehat, KV kuota mati) melempar error
+        asli sehingga job mengikuti perilaku lama (retry lokal / DLQ).
+        """
+        esc_timeout = self._escalation(job, "timeout")
+        after = self._route_escalate_after() if esc_timeout else None
+        try:
+            return await self._run_inference(job, local_sem=local_sem, escalate_after=after)
+        except EscalationDueError as exc:
+            reason = "timeout"
+            fallback: Exception = JobTimeoutError(f"{exc} (eskalasi tidak dijalankan)")
+            if not await self._llama_healthy():
+                raise fallback from exc  # llama.cpp down: bukan alasan eskalasi (13.6) → jalur ditunda lama
+        except LengthExhaustedError as exc:
+            if self._escalation(job, "length") is None:
+                raise
+            reason, fallback = "length", exc
+        if await self._hand_off(msg, job, lease, attempts, reason):
+            return None
+        raise fallback
+
+    def _route_escalate_after(self) -> float | None:
+        table, served = self._s.route_table, self._s.served_kind
+        route = table.get(served) if table and served else None
+        return route.escalate.after_s if route is not None and route.escalate is not None else None
+
+    async def _hand_off(self, msg: JsMsg, job: JobRequest, lease: JobLease, attempts: int, reason: str) -> bool:
+        """Oper job ke rute cloud. True = pesan asli sudah ditangani (ack/nak); False = batal, pakai jalur lama.
+
+        Urutan (blueprint r4 §8): kuota → CAS KV `queued` di bawah lease.lock (lalu lease dipagari agar heartbeat
+        tidak menulis PROCESSING lagi) → publish salinan job (Nats-Msg-Id `handoff-<job_id>`) → ack.
+        """
+        esc = self._escalation(job, reason)
+        if esc is None:
+            return False
+        from_kind, to_kind, target = esc
+        if target.cloud_quota is not None:
+            if self._quota is None:
+                log.error("rute tujuan eskalasi ber-kuota tetapi KV kuota tidak tersedia", extra={"to_kind": to_kind})
+                metrics.ESCALATION_SKIPPED.labels("quota_unavailable").inc()
+                return False
+            try:
+                ok = await self._quota.reserve(to_kind, job.job_id, target.cloud_quota.per_day)
+            except QuotaUnavailableError as exc:
+                log.warning("KV kuota tidak terbaca, eskalasi batal", extra={"error": str(exc)})
+                metrics.ESCALATION_SKIPPED.labels("quota_unavailable").inc()
+                return False
+            if not ok:
+                log.warning("kuota cloud habis, eskalasi batal", extra={"to_kind": to_kind})
+                metrics.ESCALATION_SKIPPED.labels("quota").inc()
+                return False
+        escalate_reason = f"local_{reason}"
+        queued = JobState(status=JobStatus.QUEUED, worker_id="handoff", attempts=0, timeouts=0,
+                          local_attempts=attempts, escalated_from=from_kind, escalated_to=to_kind,
+                          escalate_reason=escalate_reason)
+        async with lease.lock:
+            if lease.fenced:
+                await msg.nak(delay=None)
+                return True
+            try:
+                lease.revision = await self._store.update(job.job_id, queued, lease.revision)
+            except ClaimConflictError:
+                self._mark_fenced(lease, "handoff")
+                await msg.nak(delay=None)
+                return True
+            lease.fenced = True  # sudah bukan milik worker ini: heartbeat tidak boleh menulis PROCESSING lagi
+        copy = job.model_copy(update={"schema_version": 3, "kind": to_kind, "escalated_from": from_kind,
+                                      "escalate_reason": escalate_reason, "local_attempts": attempts,
+                                      "routing": Routing(escalate_on_fail=False)})
+        try:
+            await self._handoff_js.publish(target.subject, copy.model_dump_json(exclude_none=True).encode(),
+                                           timeout=self._s.nats_publish_timeout,
+                                           headers={"Nats-Msg-Id": f"handoff-{job.job_id}"})
+        except Exception as exc:
+            # KV `queued` bisa diklaim lagi worker lokal pada redelivery; reservasi kuota tidak dikembalikan.
+            log.warning("publish hand-off gagal, pesan asli di-nak", extra={"error": repr(exc)})
+            await msg.nak(delay=None)
+            return True
+        await msg.ack()
+        metrics.ESCALATED.labels(from_kind, to_kind, escalate_reason).inc()
+        metrics.JOBS_PROCESSED.labels("escalated").inc()
+        log.info("job dioper ke rute cloud", extra={"from_kind": from_kind, "to_kind": to_kind,
+                                                    "reason": escalate_reason, "local_attempts": attempts})
+        return True
 
     # -------------------------------------------------------------- helpers
     async def _reserve_quota(self, job: JobRequest) -> None:
@@ -402,12 +532,14 @@ class JobProcessor:
         await self._quota.mark_consumed(served, job.job_id)
 
     def _completed_state(self, result: JobResult, attempts: int) -> JobState:
+        esc = dict(escalated_from=result.escalated_from, escalate_reason=result.escalate_reason,
+                   local_attempts=result.local_attempts)
         state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
-                         result=result, result_stored=True)
+                         result=result, result_stored=True, **esc)
         if len(state.model_dump_json()) > self._s.kv_max_result_bytes:
             log.info("hasil terlalu besar untuk KV: ditulis ke sink dulu, KV menyimpan referensinya")
             state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
-                             result_stored=False)
+                             result_stored=False, **esc)
         return state
 
     async def _replay_completed(self, job: JobRequest, state: JobState) -> None:

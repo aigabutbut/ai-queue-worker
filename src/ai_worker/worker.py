@@ -28,6 +28,7 @@ from .natsauth import auth_options
 from .processor import JobProcessor
 from .quota import QUOTA_TTL_SECONDS, CloudQuotaStore
 from .registry import InstanceRegistry
+from .routes import Route
 from .sinks import build_sink
 from .slots import SlotPool
 from .state import JobStateStore
@@ -115,6 +116,7 @@ class Worker:
                 gate=self.gate,
                 slot_pool=self.slot_pool,
                 quota=await self._quota_store(self.js),
+                handoff_js=self.js if self._escalates() else None,
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
             self._aux_tasks.append(asyncio.create_task(
@@ -253,12 +255,21 @@ class Worker:
                 description="ai-queue-worker instance registry",
             )
 
+    def _escalates(self) -> bool:
+        """Rute worker ini punya `escalate` (13.4): processor butuh JetStream untuk publish hand-off."""
+        served, table = self.s.served_kind, self.s.route_table
+        route = table.get(served) if served is not None and table else None
+        return route is not None and route.escalate is not None
+
     async def _quota_store(self, js: JetStreamContext) -> CloudQuotaStore | None:
         """KV kuota cloud hanya untuk worker yang melayani rute ber-`cloud_quota` (13.5)."""
         served = self.s.served_kind
         table = self.s.route_table
         route = table.get(served) if served is not None and table else None
-        if route is None or route.cloud_quota is None:
+        target = table.get(route.escalate.to_kind) if route is not None and route.escalate is not None else None
+        # Worker cloud ber-kuota memesan untuk dirinya; worker lokal ber-`escalate` memesan untuk rute tujuan (13.4).
+        quota_route = route if route is not None and route.cloud_quota is not None else target
+        if quota_route is None or quota_route.cloud_quota is None:
             return None
         try:
             kv = await js.key_value(self.s.nats_quota_bucket)
@@ -271,7 +282,8 @@ class Worker:
                 storage=StorageType.FILE,
                 description="ai-queue-worker cloud quota reservations (per kind per day)",
             )
-        log.info("kuota cloud aktif", extra={"kind": served, "per_day": route.cloud_quota.per_day,
+        kind = served if quota_route is route else route.escalate.to_kind  # type: ignore[union-attr]
+        log.info("kuota cloud aktif", extra={"kind": kind, "per_day": quota_route.cloud_quota.per_day,
                                              "tz": self.s.quota_tz})
         return CloudQuotaStore(kv, self.s.quota_tz)
 
@@ -462,6 +474,10 @@ class Worker:
             if self.s.llm_provider == "cloud":
                 raise StartupError("LLM_PROVIDER=cloud butuh WORKER_ROUTE dan tabel rute (ROUTES_JSON/ROUTES_FILE) "
                                    "agar kebijakan data rute cloud bisa ditegakkan")
+            # Rute dari kecocokan NATS_SUBJECT tetap terikat aturan eskalasi (13.4 mengoper job dari rute ini).
+            served = self.s.served_kind
+            if served is not None and table is not None and (route := table.get(served)) is not None:
+                self._check_escalation(served, route)
             return
         route = table.get(route_name)
         if route is None:
@@ -475,6 +491,9 @@ class Worker:
         if route.provider != self.s.llm_provider:
             raise StartupError(f"WORKER_ROUTE {route_name!r} ber-provider {route.provider!r}, tetapi "
                                f"LLM_PROVIDER={self.s.llm_provider!r}")
+        self._check_escalation(route_name, route)
+
+    def _check_escalation(self, route_name: str, route: Route) -> None:
         esc = route.escalate
         if esc is not None:
             if esc.after_s >= self.s.job_timeout:

@@ -26,11 +26,13 @@ from e2e_stack import NATS_PASSWORDS, PROJECT_SRC, AuthStack, WorkerProc, find_n
 
 NATS_BIN = find_nats_server()
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
-ROUTES = {"general": {"subject": "jobs.ai.process", "backend_id": "b1"},
+ROUTES = {"general": {"subject": "jobs.ai.process", "backend_id": "b1", "data_class": "normal",
+                      # Langkah 13.4: inference lokal > 2 dtk → dioper ke cloud-analysis (job ber-routing saja).
+                      "escalate": {"to_kind": "cloud-analysis", "after_s": 2, "on": ["timeout", "length"]}},
           "analysis": {"subject": "jobs.ai.kind.analysis", "backend_id": "b1"},
           # Langkah 13.5: rute cloud ber-kuota 1/hari (backend = fake llama yang sama).
           "cloud-analysis": {"subject": "jobs.ai.cloud.analysis", "backend_id": "cloud-b", "provider": "cloud",
-                             "data_class": "normal", "cloud_quota": {"per_day": 1}}}
+                             "data_class": "normal", "cloud_quota": {"per_day": 2}}}
 RUNNER_KEY = "runner-e2e"
 CLOUD_KEY = "cloud-e2e"
 
@@ -91,6 +93,7 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
     """Worker (2 rute, slot pool) + gateway ai-queue-worker, runner + gateway agent-runner, masing-masing user-nya."""
     procs: dict[str, WorkerProc] = {}
     common = {"ROUTES_JSON": json.dumps(ROUTES), "BACKEND_ID": "b1", "SLOT_POOL_ENABLED": "true",
+              "LLM_CANCEL_VERIFIED": "true",
               "KV_MAX_RESULT_BYTES": "1024"}  # hasil besar → stream, dibaca gateway lewat MSG.GET
     procs["worker"] = stack.start_worker("auth-worker", WORKER_ID="auth-general", **common, **login("worker"))
     procs["route"] = stack.start_worker(
@@ -172,8 +175,8 @@ async def test_services_run_with_own_users_without_violations(stack: AuthStack, 
     assert stack.violations() == [], "\n".join(stack.violations())
 
 
-async def test_cloud_quota_with_own_users(stack: AuthStack, services) -> None:
-    """13.5: worker cloud membuat & menulis KV AI_CLOUD_QUOTA, gateway membacanya, job ke-2 hari itu → DLQ."""
+async def test_cloud_quota_and_escalation_with_own_users(stack: AuthStack, services) -> None:
+    """13.5 + 13.4: kuota 2/hari. Job cloud langsung (1), hand-off lokal → cloud (2), job ke-3 → DLQ kuota."""
     def cloud_job(job_id: str) -> dict:
         return {"schema_version": 3, "job_id": job_id, "prompt": "ringkas", "kind": "cloud-analysis",
                 "data_class": "normal"}
@@ -181,13 +184,23 @@ async def test_cloud_quota_with_own_users(stack: AuthStack, services) -> None:
                                            CLOUD_KEY)
     assert status == 200 and body["status"] == "completed", (body, services["cloud"].log)
     assert body["result"]["worker_id"] == "auth-cloud"
+
+    # 13.4: job lokal (kind general, legacy key) yang lambat dioper worker lokal ke cloud-analysis.
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=40",
+                                           {"schema_version": 3, "job_id": "auth-esc-1", "prompt": "SLOWONCE:6",
+                                            "data_class": "normal", "routing": {"escalate_on_fail": True}})
+    assert status == 200 and body["status"] == "completed", (body, services["worker"].log, services["cloud"].log)
+    result = body["result"]
+    assert result["worker_id"] == "auth-cloud" and result["escalated_from"] == "general", result
+    assert result["escalate_reason"] == "local_timeout" and result["local_attempts"] == 1, result
+
     status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=30", cloud_job("auth-cloud-2"),
                                            CLOUD_KEY)
     assert body["status"] == "failed" and "cloud_quota_exhausted" in body.get("error", ""), \
         (body, services["cloud"].log)
     status, body = await asyncio.to_thread(stack.gateway, "GET", "/v1/routes")
     quota = {r["kind"]: r for r in body["routes"]}["cloud-analysis"]["quota_today"]
-    assert quota is not None and quota["used"] == 1 and quota["remaining"] == 0, (body, services["gateway"].log)
+    assert quota is not None and quota["used"] == 2 and quota["remaining"] == 0, (body, services["gateway"].log)
     assert stack.violations() == [], "\n".join(stack.violations())
 
     # Gateway hanya membaca: menulis KV kuota ditolak.
@@ -202,7 +215,8 @@ async def test_cloud_quota_with_own_users(stack: AuthStack, services) -> None:
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
     cases = [  # (user, subject yang tidak boleh di-publish)
         ("gateway", "jobs.ai.completed"), ("gateway", "jobs.ai.dlq"), ("gateway", "jobs.agent.run"),
-        ("worker", "jobs.ai.process"), ("worker", "jobs.agent.run"), ("worker", "$KV.AGENT_JOB_STATE.x"),
+        ("worker", "jobs.ai.process"), ("worker", "jobs.ai.kind.analysis"),
+        ("worker", "jobs.agent.run"), ("worker", "$KV.AGENT_JOB_STATE.x"),
         ("runner", "jobs.ai.process"), ("runner", "$KV.AI_JOB_STATE.x"), ("runner_gw", "jobs.ai.process"),
         ("runner_gw", "jobs.agent.completed"),
     ]
