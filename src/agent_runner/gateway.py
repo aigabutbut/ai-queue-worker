@@ -2,6 +2,8 @@
 
     POST /v1/runs[?wait=<detik>]      kirim job (schema = pesan jobs.agent.run; job_id opsional)
     GET  /v1/runs/{job_id}[?wait=..]  status / hasil
+    DELETE /v1/runs/{job_id}[?reason=..&wait=..]  cancel (CANCEL_ENABLED; 200 cancelled, 202 masih dihentikan,
+                                                  409 sudah selesai)
     GET  /healthz                     koneksi NATS (tanpa auth)
 
 Bentuk respons sama dengan gateway worker (`job_id`, `status`, `attempts`, `error`, `result`):
@@ -16,6 +18,7 @@ import contextlib
 import hmac
 import json
 import logging
+import re
 import signal
 import sys
 import time
@@ -29,8 +32,10 @@ from nats.js.errors import BucketNotFoundError
 from pydantic import ValidationError
 
 from ai_worker.log import setup_logging
+from ai_worker.models import JOB_ID_PATTERN
 from ai_worker.natsauth import auth_options
 
+from .cancel import request_run_cancel
 from .config import RunnerSettings
 from .executor import Executor, UnknownRepo
 from .models import InvalidRunJob, RunState, RunStatus, parse_run_job
@@ -38,7 +43,7 @@ from .processor import ClaimConflict, RunStateStore
 
 log = logging.getLogger("agent_runner.gateway")
 
-TERMINAL = (RunStatus.COMPLETED, RunStatus.FAILED)
+TERMINAL = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
 NATS_ERRORS = (TimeoutError, nats.errors.Error)
 POLL_INTERVAL = 1.0
 
@@ -46,7 +51,7 @@ POLL_INTERVAL = 1.0
 def run_view(job_id: str, state: RunState | None) -> dict[str, Any]:
     if state is None:
         return {"job_id": job_id, "status": "unknown", "attempts": 0, "error": None, "result": None}
-    return {
+    view = {
         "job_id": job_id,
         "status": state.status.value,
         "attempts": state.attempts,
@@ -54,13 +59,18 @@ def run_view(job_id: str, state: RunState | None) -> dict[str, Any]:
         "result": state.result.model_dump(mode="json") if state.result else None,
         "updated_at": state.updated_at.isoformat(),
     }
+    if state.cancel_requested is not None:
+        view["cancel_requested"] = state.cancel_requested.model_dump(mode="json")
+    return view
 
 
 class RunnerGateway:
-    def __init__(self, settings: RunnerSettings, store: RunStateStore, js: Any, health: Any = None) -> None:
+    def __init__(self, settings: RunnerSettings, store: RunStateStore, js: Any, health: Any = None,
+                 nc: Any = None) -> None:
         self.s = settings
         self.store = store
         self.js = js
+        self._nc = nc  # core NATS untuk sinyal cancel (boleh hilang; runner juga mengecek KV berkala)
         self._health = health
         self._repos = Executor(settings)
         self.stopping = asyncio.Event()
@@ -70,6 +80,7 @@ class RunnerGateway:
         app.router.add_get("/healthz", self.healthz)
         app.router.add_post("/v1/runs", self.submit)
         app.router.add_get("/v1/runs/{job_id}", self.get_run)
+        app.router.add_delete("/v1/runs/{job_id}", self.cancel)
         return app
 
     @web.middleware
@@ -124,6 +135,31 @@ class RunnerGateway:
             log.warning("NATS tidak tersedia", extra={"job_id": job.job_id, "error": repr(exc)})
             return self._unavailable(job.job_id)
         return await self._respond(job.job_id, wait)
+
+    async def cancel(self, request: web.Request) -> web.Response:
+        if not self.s.cancel_enabled:
+            return web.json_response({"error": "cancel run dinonaktifkan (CANCEL_ENABLED=false)",
+                                      "reason": "cancel_disabled"}, status=403)
+        job_id = request.match_info["job_id"]
+        if not re.fullmatch(JOB_ID_PATTERN, job_id):
+            return web.json_response({"error": "job_id tidak valid"}, status=400)
+        wait = self._wait(request)
+        reason = (request.query.get("reason") or "dibatalkan lewat gateway runner").strip()[:200]
+        try:
+            out = await request_run_cancel(self.store, job_id, reason=reason, by="gateway")
+        except NATS_ERRORS as exc:
+            log.warning("NATS tidak tersedia saat cancel", extra={"job_id": job_id, "error": repr(exc)})
+            return self._unavailable(job_id)
+        log.info("cancel run diminta", extra={"job_id": job_id, "outcome": out.outcome, "reason": reason})
+        if out.signal:
+            payload = json.dumps({"job_id": job_id, "reason": reason}).encode()
+            try:
+                await (self._nc or self.js).publish(self.s.nats_cancel_subject, payload)
+            except Exception as exc:  # sinyal boleh hilang: runner menemukannya di cek KV berikutnya
+                log.warning("sinyal cancel gagal terkirim", extra={"job_id": job_id, "error": repr(exc)})
+        if out.outcome == "conflict":
+            return web.json_response(run_view(job_id, out.state), status=409)
+        return await self._respond(job_id, wait if out.outcome == "cancelling" else 0.0)
 
     async def get_run(self, request: web.Request) -> web.Response:
         return await self._respond(request.match_info["job_id"], self._wait(request), unknown_status=404)
@@ -181,7 +217,7 @@ async def serve(settings: RunnerSettings) -> int:
     if kv is None:
         await nc.close()
         return 0
-    gw = RunnerGateway(settings, RunStateStore(kv), js, health=lambda: nc.is_connected)
+    gw = RunnerGateway(settings, RunStateStore(kv), js, health=lambda: nc.is_connected, nc=nc)
     runner = web.AppRunner(gw.app(), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, settings.gateway_host, settings.gateway_port).start()

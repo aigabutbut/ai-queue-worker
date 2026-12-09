@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from ai_worker.models import JOB_ID_PATTERN
+from ai_worker.models import JOB_ID_PATTERN, CancelRequest
 
 SCHEMA_VERSION = 1
 REPO_PATTERN = r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
@@ -93,6 +93,7 @@ class RunStatus(StrEnum):
     RETRY_WAIT = "retry_wait"
     COMPLETED = "completed"
     FAILED = "failed"  # kegagalan infra/permanen → DLQ (bukan "test merah")
+    CANCELLED = "cancelled"  # dibatalkan (V4 8b-2): tanpa DLQ, tidak dijalankan ulang
 
 
 class RunState(BaseModel):
@@ -103,6 +104,7 @@ class RunState(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
     error: str | None = None
     result: RunResult | None = None
+    cancel_requested: CancelRequest | None = None  # diisi pembatal saat job `running` (pemilik yang menghentikan)
 
     def lease_active(self, now: float | None = None) -> bool:
         return self.status == RunStatus.RUNNING and self.lease_until > (now or time.time())

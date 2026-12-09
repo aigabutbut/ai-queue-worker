@@ -116,6 +116,14 @@ langkah operasional berizin (aktifkan `allow_msg_ttl` dulu, baru worker mengirim
   tetap terbit di `jobs.ai.completed` walau status akhirnya `cancelled` (at-least-once, diterima).
 - agent-runner menyusul di 8b-2.
 
+**Implementasi 8b-2 (v3.9.0, agent-runner):** aturan pembatal sama (`agent_runner.cancel.request_run_cancel`,
+status `running` menggantikan `processing`). Runner tidak memperpanjang lease job, jadi deteksi di luar sinyal
+memakai cek KV berkala (`CANCEL_POLL_INTERVAL`, default `NATS_ACK_WAIT`/4) dan CAS saat menulis hasil/`retry_wait`
+(sebelumnya tulis biasa). Membatalkan task job menjalankan `docker rm -f` container langkah + cleanup jaringan &
+Postgres sandbox (sudah ada untuk timeout/shutdown). Subject sinyal dipakai bersama worker; masing-masing hanya
+bertindak bila KV-nya sendiri meminta. Shutdown yang terjadi setelah cancel diminta menulis `cancelled` (bukan
+`retry_wait`) agar job tidak dihidupkan lagi.
+
 ### 6. Auth HTTP service V4 (kontrak untuk Langkah 9/10)
 
 - **Rujukan:** RFC 6750 (Bearer token), OWASP (perbandingan secret constant-time, log audit untuk aksi tulis).

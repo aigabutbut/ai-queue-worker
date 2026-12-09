@@ -45,6 +45,10 @@ class RunnerSettings(BaseSettings):
     events_enabled: bool = False
     events_create_stream: bool = False  # buat stream AI_EVENTS saat start bila belum ada
     events_stream: str = "AI_EVENTS"
+    # Cancel job (V4 8b-2, ADR 0001 §5). Mati = gateway menolak DELETE, runner tidak mendengar sinyal/polling.
+    cancel_enabled: bool = False
+    nats_cancel_subject: str = "ai.control.cancel"
+    cancel_poll_interval: float | None = Field(default=None, gt=0)  # cek KV saat job jalan; None = ack_wait/4
 
     # --- eksekusi ------------------------------------------------------------------------
     max_attempts: int = Field(default=2, ge=1)  # percobaan untuk kegagalan INFRA (bukan test merah)
@@ -112,6 +116,10 @@ class RunnerSettings(BaseSettings):
     @property
     def heartbeat_interval(self) -> float:
         return self.nats_ack_wait / 4
+
+    @property
+    def cancel_poll_seconds(self) -> float:
+        return self.cancel_poll_interval or self.heartbeat_interval
 
     @property
     def lease_seconds(self) -> float:
