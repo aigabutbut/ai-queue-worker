@@ -39,3 +39,7 @@ class LLMQueueTimeoutError(WorkerError):
 
 class ClaimConflictError(WorkerError):
     """Revisi KV berubah ketika mencoba klaim job (CAS gagal)."""
+
+
+class CloudQuotaExhaustedError(WorkerError):
+    """Kuota harian rute cloud habis (Langkah 13.5). Tidak di-retry → DLQ `cloud_quota_exhausted`."""

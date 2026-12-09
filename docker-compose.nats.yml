@@ -132,7 +132,10 @@ configs:
                   "$$KV.AI_WORKERS.>",
                   "$$JS.API.STREAM.*.KV_AI_LLM_SLOTS", "$$JS.API.DIRECT.GET.KV_AI_LLM_SLOTS.>",
                   "$$JS.API.STREAM.MSG.GET.KV_AI_LLM_SLOTS", "$$JS.API.CONSUMER.*.KV_AI_LLM_SLOTS.>",
-                  "$$KV.AI_LLM_SLOTS.>"
+                  "$$KV.AI_LLM_SLOTS.>",
+                  "$$JS.API.STREAM.*.KV_AI_CLOUD_QUOTA", "$$JS.API.DIRECT.GET.KV_AI_CLOUD_QUOTA.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_CLOUD_QUOTA", "$$JS.API.CONSUMER.*.KV_AI_CLOUD_QUOTA.>",
+                  "$$KV.AI_CLOUD_QUOTA.>"
                 ]
                 deny: $$JS_DENY
               }
@@ -147,9 +150,11 @@ configs:
                   "$$JS.API.STREAM.INFO.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
                   "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
                   "$$JS.API.STREAM.INFO.KV_AI_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AI_JOB_STATE.>",
-                  "$$JS.API.STREAM.MSG.GET.KV_AI_JOB_STATE", "$$KV.AI_JOB_STATE.>"
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_JOB_STATE", "$$KV.AI_JOB_STATE.>",
+                  "$$JS.API.STREAM.INFO.KV_AI_CLOUD_QUOTA", "$$JS.API.DIRECT.GET.KV_AI_CLOUD_QUOTA.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_AI_CLOUD_QUOTA"
                 ]
-                deny: ["jobs.ai.completed", "jobs.ai.dlq"]
+                deny: ["jobs.ai.completed", "jobs.ai.dlq", "$$KV.AI_CLOUD_QUOTA.>"]
               }
               subscribe: { allow: ["_INBOX.>"] }
             } }

@@ -48,6 +48,12 @@ BACKEND_SLOTS_DISCOVERED = Gauge(
 ACTIVE_JOBS = Gauge("ai_worker_active_jobs", "Job yang sedang ditangani worker")
 LLM_ACTIVE = Gauge("ai_worker_llm_active_requests", "Request inference yang sedang berjalan")
 LLM_UP = Gauge("ai_worker_llm_up", "1 jika health check llama.cpp terakhir sukses")
+# Kuota harian cloud (Langkah 13.5): reservasi, bukan hitungan panggilan aktual.
+CLOUD_QUOTA_USED = Gauge("ai_cloud_quota_used", "Reservasi kuota cloud hari ini (zona QUOTA_TZ)", ["kind"])
+CLOUD_QUOTA_UNCONSUMED = Gauge("ai_cloud_quota_reserved_unconsumed",
+                               "Reservasi kuota cloud hari ini yang belum tercatat memanggil backend", ["kind"])
+CLOUD_QUOTA_EXHAUSTED = Counter("ai_cloud_quota_exhausted_total", "Job ke DLQ karena kuota cloud harian habis",
+                                ["kind"])
 
 
 INFO = Gauge("ai_worker_info", "Identitas instance worker (nilai selalu 1)",
