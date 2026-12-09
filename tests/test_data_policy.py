@@ -8,7 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from ai_worker.clients import ClientError, ClientTable, key_hash
 from ai_worker.errors import InvalidJobError, StartupError
 from ai_worker.gateway import Gateway
-from ai_worker.models import parse_job
+from ai_worker.models import JobState, JobStatus, parse_job
 from ai_worker.routes import RouteError, RouteTable
 from ai_worker.state import JobStateStore
 from ai_worker.worker import Worker
@@ -214,6 +214,15 @@ async def test_cloud_worker_rejects_non_normal_jobs(make_harness, tmp_path, extr
     await h.processor.handle(msg)
     assert msg.actions == [("term", None)] and h.llm.calls == 0
     assert h.js.on(s.nats_dlq_subject)[0]["reason"] == "policy_violation"
+
+
+async def test_policy_violation_marks_gateway_queued_state_failed(make_harness, tmp_path):
+    s = cloud_settings(tmp_path)
+    h = make_harness(ok_response(), settings_obj=s)
+    await h.store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+    await h.processor.handle(FakeMsg(job(), subject="jobs.ai.cloud.analysis"))
+    st, _ = await h.store.get("job-1")
+    assert st.status == JobStatus.FAILED and st.error.startswith("policy_violation:")
 
 
 async def test_cloud_worker_processes_normal_job_and_records_client(make_harness, tmp_path):

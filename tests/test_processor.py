@@ -325,3 +325,53 @@ async def test_transient_failures_do_not_consume_timeout_budget(make_harness, se
         assert msg.final == "nak"
     st = await state_of(h)
     assert st.attempts == 2 and st.timeouts == 1
+
+
+# --- Job yang ditolak sebelum diklaim (invalid/wrong_route/policy) tidak boleh tetap "queued" di KV ---------------
+async def test_invalid_job_marks_gateway_queued_state_failed(make_harness, settings):
+    h = make_harness()
+    await h.store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+    msg = FakeMsg(json.dumps({"job_id": "job-1", "prompt": 123}).encode())
+    await h.processor.handle(msg)
+
+    assert msg.actions == [("term", None)]
+    letter = h.js.on(settings.nats_dlq_subject)[0]
+    assert letter["reason"] == "invalid_job" and letter["job_id"] == "job-1"
+    st = await state_of(h)
+    assert st.status == JobStatus.FAILED and st.error.startswith("invalid_job:")
+
+
+async def test_invalid_job_without_kv_state_creates_nothing(make_harness):
+    h = make_harness()
+    await h.processor.handle(FakeMsg(json.dumps({"job_id": "job-1", "prompt": 123}).encode()))
+    assert await state_of(h) is None
+
+
+@pytest.mark.parametrize("raw", [b"garbage", b'{"job_id": 1}', b'{"job_id": "../x"}', b"[1, 2]"])
+async def test_invalid_job_unusable_job_id_is_ignored(make_harness, settings, raw):
+    h = make_harness()
+    msg = FakeMsg(raw)
+    await h.processor.handle(msg)
+    assert msg.actions == [("term", None)]
+    assert h.js.on(settings.nats_dlq_subject)[0]["job_id"] is None
+
+
+async def test_dlq_without_lease_never_overwrites_non_queued_state(make_harness):
+    h = make_harness()
+    running = JobState(status=JobStatus.PROCESSING, worker_id="worker-lain", attempts=1)
+    await h.store.claim("job-1", running, None)
+    await h.processor.handle(FakeMsg(json.dumps({"job_id": "job-1", "prompt": 123}).encode()))
+    st = await state_of(h)
+    assert st.status == JobStatus.PROCESSING and st.worker_id == "worker-lain"
+
+
+async def test_dlq_state_write_failure_still_terms(make_harness, settings):
+    h = make_harness()
+    await h.store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+
+    async def boom(*a, **k):
+        raise RuntimeError("NATS putus")
+    h.store.get = boom
+    msg = FakeMsg(json.dumps({"job_id": "job-1", "prompt": 123}).encode())
+    await h.processor.handle(msg)
+    assert msg.actions == [("term", None)]

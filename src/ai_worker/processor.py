@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import random
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -37,7 +39,7 @@ from .gate import LLMGate
 from .heartbeat import Heartbeat
 from .llm_client import EmbeddingResponse, LLMResponse
 from .log import bind, unbind
-from .models import DeadLetter, JobRequest, JobResult, JobState, JobStatus, ResultRef, parse_job, utcnow
+from .models import JOB_ID_PATTERN, DeadLetter, JobRequest, JobResult, JobState, JobStatus, ResultRef, parse_job, utcnow
 from .sinks import ResultSink
 from .slots import Slot, SlotPool
 from .state import JobStateStore
@@ -450,8 +452,9 @@ class JobProcessor:
             # Sudah diketahui bukan pemilik lagi: jangan terbitkan DLQ untuk job milik worker lain.
             await msg.nak(delay=None)
             return
+        job_id = job.job_id if job else _raw_job_id(msg.data)  # payload invalid: job_id bila masih terbaca
         letter = DeadLetter(
-            job_id=job.job_id if job else None,
+            job_id=job_id,
             reason=reason,
             error=error[:2000],
             attempts=attempts,
@@ -476,9 +479,32 @@ class JobProcessor:
                 await self._write_fenced(lease, failed, "failed")
             except Exception as exc:  # DLQ sudah aman; status KV hanya optimisasi
                 log.warning("gagal menulis status failed ke KV", extra={"error": repr(exc)})
+        else:
+            await self._fail_unclaimed(job_id, reason, error, attempts)
         await msg.term()
         metrics.JOBS_PROCESSED.labels("dead_lettered").inc()
         log.warning("job dipindahkan ke DLQ", extra={"reason": reason})
+
+    async def _fail_unclaimed(self, job_id: str | None, reason: str, error: str, attempts: int) -> None:
+        """Job ditolak sebelum diklaim (invalid_job, wrong_route, policy_violation): tandai `failed` di KV.
+
+        Hanya status `queued` (ditulis gateway) yang diganti, dengan CAS: status milik worker lain (processing,
+        completed, ...) tidak pernah ditimpa, dan job tanpa status tidak dibuatkan. Tanpa ini gateway terus
+        melaporkan `queued` sampai klien timeout padahal job sudah pasti di DLQ. Best-effort: DLQ sudah terbit.
+        """
+        if job_id is None:
+            return
+        try:
+            state, revision = await self._store.get(job_id)
+            if state is None or revision is None or state.status != JobStatus.QUEUED:
+                return
+            await self._store.update(job_id, JobState(status=JobStatus.FAILED, worker_id=self.worker_id,
+                                                      attempts=attempts, error=f"{reason}: {error}"[:1000]),
+                                     revision)
+        except ClaimConflictError:
+            log.info("status job berubah saat ditandai failed, dibiarkan", extra={"job_id": job_id})
+        except Exception as exc:
+            log.warning("gagal menulis status failed ke KV", extra={"error": repr(exc), "job_id": job_id})
 
     async def _on_cancel(self, msg: JsMsg, ctx: dict[str, Any]) -> None:
         async def cleanup() -> None:
@@ -500,3 +526,13 @@ class JobProcessor:
             await msg.nak(delay=delay)
         except Exception as exc:
             log.warning("nak gagal; pesan akan redeliver setelah ack_wait", extra={"error": repr(exc)})
+
+
+def _raw_job_id(data: bytes) -> str | None:
+    """job_id dari payload yang gagal validasi, hanya bila berbentuk job_id sah (dipakai sebagai key KV)."""
+    try:
+        obj = json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    jid = obj.get("job_id") if isinstance(obj, dict) else None
+    return jid if isinstance(jid, str) and re.fullmatch(JOB_ID_PATTERN, jid) else None
