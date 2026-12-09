@@ -661,7 +661,7 @@ src/ai_worker/
 |---|---|---|
 | **V1** (`v1.0.0`) | ✅ selesai | Satu worker per jalur, idempotensi KV, retry/DLQ, gateway HTTP, node n8n. |
 | **V2** (`v2.0.0`) | ✅ selesai | Beberapa instance per jalur: pagar status job (CAS + renew lease), registry instance, [slot pool](#concurrency-sadar-resource-slot-pool) terdistribusi dengan handoff antar-instance. |
-| **V3** (`v3.0.0`–`v3.6.0`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`). |
+| **V3** (`v3.0.0`–`v3.6.1`) | ✅ selesai | [Routing per jenis job](#rute--jenis-job): schema v2 (`kind`/`task`/`input`), tabel rute di gateway, rute `general` / `heavy` / `analysis` / `embedding`; task embedding dengan hasil besar sink-dulu; node n8n 0.2.0 (Job Kind + Embedding); login NATS per service (`v3.1.0`); stack satu-rute di backend sendiri (`v3.2.0`); kebijakan data cloud + schema 3 + klien gateway (`v3.3.0`); `LLM_STREAM` untuk proxy cloud (`v3.4.0`); job yang ditolak sebelum klaim jadi `failed` di KV (`v3.4.1`); kebijakan rute eskalasi + kuota harian cloud (`v3.5.0`); hand-off eskalasi lokal → cloud (`v3.6.0`); hand-off tanpa model lokal (`v3.6.1`). |
 | **V4** | 📝 direncanakan | Event job + helper lease bersama → cancel job → **Supervisor** (alert armada: rute tanpa worker, backlog, DLQ, slot tertahan; replay DLQ dengan job_id baru). **Scheduler** (cron idempotent + kuota) menyusul bila jadwal n8n tidak lagi cukup. |
 | **V5** | 💭 bersyarat | Agent Lifecycle Controller: state machine agent multi-langkah (Architect → Builder → QA → Security → review manusia), menggantikan orkestrasi di n8n. |
 
@@ -670,6 +670,7 @@ Riwayat rilis:
 - `v3.4.1`: perbaikan: job `invalid_job` / `wrong_route` / `policy_violation` tidak lagi tertahan `queued` di KV (PR #19).
 - `v3.5.0`: tabel rute dengan `escalate` / `cloud_quota` + field eskalasi di job/hasil (PR #21, node n8n 0.3.1); kuota harian panggilan cloud dengan reservasi CAS, DLQ `cloud_quota_exhausted`, `quota_today` di `GET /v1/routes`, ACL KV `AI_CLOUD_QUOTA` (PR #22).
 - `v3.6.0`: hand-off eskalasi worker lokal → rute cloud saat `after_s` lewat atau token habis (`length`), POST ulang ke rute cloud, ACL `aiq-worker` publish `jobs.ai.cloud.>`, validasi `escalate` untuk rute lewat `NATS_SUBJECT` (PR #24).
+- `v3.6.1`: salinan job hasil hand-off (worker maupun POST ulang di gateway) tidak membawa `model` lokal — backend cloud menolak nama model yang tidak dikenalnya (9router HTTP 403); rute cloud memakai modelnya sendiri.
   Default `false`, sehingga perilakunya sama dengan `v3.3.0`.
 - `v3.3.0`: persiapan rute cloud. `LLM_HEALTH_PATH` / `LLM_503_IS_LOADING` untuk backend proxy, field rute
   `provider` / `data_class`, job schema 3 (`data_class`, `source_client`), `GATEWAY_CLIENTS_JSON` (kind cloud harus

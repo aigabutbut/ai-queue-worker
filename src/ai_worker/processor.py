@@ -491,9 +491,11 @@ class JobProcessor:
                 await msg.nak(delay=None)
                 return True
             lease.fenced = True  # sudah bukan milik worker ini: heartbeat tidak boleh menulis PROCESSING lagi
+        # `model` dibuang: nama model lokal (mis. qwen4-35b-a3b) tidak dikenal backend cloud (9router 403); rute cloud
+        # memakai modelnya sendiri (LLM_MODEL / combo).
         copy = job.model_copy(update={"schema_version": 3, "kind": to_kind, "escalated_from": from_kind,
                                       "escalate_reason": escalate_reason, "local_attempts": attempts,
-                                      "routing": Routing(escalate_on_fail=False)})
+                                      "routing": Routing(escalate_on_fail=False), "model": None})
         try:
             await self._handoff_js.publish(target.subject, copy.model_dump_json(exclude_none=True).encode(),
                                            timeout=self._s.nats_publish_timeout,

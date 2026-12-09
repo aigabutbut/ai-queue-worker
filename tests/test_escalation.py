@@ -306,6 +306,16 @@ async def test_cloud_worker_does_not_count_handoff_reservation_twice(make_harnes
 
 
 # ------------------------------------------------------------------ E-13 gateway
+async def test_handoff_drops_local_model(make_harness, tmp_path):
+    """Nama model lokal tidak ikut ke rute cloud (9router menolak model yang tidak dikenalnya, HTTP 403)."""
+    h = local(make_harness, tmp_path, length_error())
+    msg = FakeMsg(esc_job(model="qwen4-35b-a3b"))
+    await h.processor.handle(msg)
+    assert msg.final == "ack"
+    [copy] = handoffs(h)
+    assert "model" not in copy and copy["escalate_reason"] == "local_length"
+
+
 async def test_e13_repost_after_handoff_goes_to_cloud_subject(tmp_path):
     s = make_settings(routes_json=json.dumps(table()), output_dir=str(tmp_path), gateway_api_key="k")
     js = FakeJS()
@@ -327,6 +337,26 @@ async def test_e13_repost_after_handoff_goes_to_cloud_subject(tmp_path):
     assert subject == CLOUD_SUBJECT and headers == {"Nats-Msg-Id": "handoff-job-1"}
     assert body["kind"] == "cloud-analysis" and body["escalated_from"] == "general"
     assert body["local_attempts"] == 2 and body["routing"] == {"escalate_on_fail": False}
+
+
+async def test_repost_after_handoff_drops_local_model(tmp_path):
+    s = make_settings(routes_json=json.dumps(table()), output_dir=str(tmp_path), gateway_api_key="k")
+    js = FakeJS()
+    store = JobStateStore(FakeKV())
+    await store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="handoff", escalated_from="general",
+                                        escalated_to="cloud-analysis", escalate_reason="local_length",
+                                        local_attempts=1), None)
+    client = TestClient(TestServer(Gateway(s, store, js).app()))
+    await client.start_server()
+    try:
+        resp = await client.post("/v1/jobs", json={"job_id": "job-1", "prompt": "halo", "data_class": "normal",
+                                                   "model": "qwen4-35b-a3b", "routing": {"escalate_on_fail": True}},
+                                 headers={"X-API-Key": "k"})
+        assert resp.status == 202
+    finally:
+        await client.close()
+    [(subject, payload, _)] = js.published
+    assert subject == CLOUD_SUBJECT and "model" not in json.loads(payload)
 
 
 async def test_repost_without_handoff_unchanged(tmp_path):
