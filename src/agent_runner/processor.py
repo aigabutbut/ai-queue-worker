@@ -17,6 +17,7 @@ from typing import Any
 
 from nats.js.errors import KeyWrongLastSequenceError
 
+from ai_common.events import EventPublisher
 from ai_worker.dlq import DeadLetterPublisher
 from ai_worker.heartbeat import Heartbeat
 from ai_worker.log import bind, unbind
@@ -79,13 +80,15 @@ def _delivery(msg: Any) -> tuple[int, int | None]:
 
 class RunProcessor:
     def __init__(self, settings: RunnerSettings, *, store: RunStateStore, js: Any, executor: Executor,
-                 dlq: DeadLetterPublisher, alerter: Any) -> None:
+                 dlq: DeadLetterPublisher, alerter: Any, events: EventPublisher | None = None) -> None:
         self.s = settings
         self.store = store
         self.js = js
         self.executor = executor
         self.dlq = dlq
         self.alerter = alerter
+        self.events = events or EventPublisher(js, enabled=settings.events_enabled, source="agent_runner",
+                                               worker_id=settings.runner_id)
 
     async def handle(self, msg: Any) -> None:
         delivery, seq = _delivery(msg)
@@ -146,6 +149,7 @@ class RunProcessor:
             return
         ctx.update(claimed=True, attempts=attempts)
         bind(attempt=attempts)
+        await self.events.emit("started", job_id=job.job_id, attempt=attempts, kind=job.task)
         log.info("job runner dimulai", extra={"ref": job.ref, "has_patch": bool(job.patch)})
 
         try:
@@ -161,6 +165,8 @@ class RunProcessor:
                 await self.store.put(job.job_id, RunState(status=RunStatus.RETRY_WAIT, runner_id=self.s.runner_id,
                                                           attempts=attempts, error=str(exc)[:1000]))
                 await msg.nak(delay=self.s.nats_nak_delay)
+                await self.events.emit("retry", job_id=job.job_id, attempt=attempts, kind=job.task,
+                                       reason="infra_error")
             return
 
         await self.store.put(job.job_id, RunState(status=RunStatus.COMPLETED, runner_id=self.s.runner_id,
@@ -170,6 +176,8 @@ class RunProcessor:
         self.alerter.record_success()
         metrics.JOBS.labels("passed" if result.passed else "failed_checks").inc()
         metrics.DURATION.observe(result.duration_ms / 1000)
+        await self.events.emit("completed", job_id=job.job_id, attempt=attempts, kind=job.task,
+                               duration_ms=result.duration_ms, reason=None if result.passed else "checks_failed")
         log.info("job runner selesai", extra={"passed": result.passed, "summary": result.summary,
                                               "duration_ms": result.duration_ms, "commit": result.commit})
 
@@ -198,6 +206,8 @@ class RunProcessor:
                                                           attempts=attempts, error=f"{reason}: {error}"[:1000]))
         await msg.term()
         metrics.JOBS.labels("dead_lettered").inc()
+        await self.events.emit("failed", job_id=letter.job_id, attempt=attempts, kind=job.task if job else None,
+                               reason=reason)
 
     async def _on_cancel(self, msg: Any, ctx: dict[str, Any]) -> None:
         async def cleanup() -> None:

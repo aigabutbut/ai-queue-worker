@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 
+from ai_common.events import EventPublisher
 from ai_worker.alerter import TelegramAlerter
 from ai_worker.config import Settings
 from ai_worker.dlq import DeadLetterPublisher
@@ -205,6 +206,8 @@ def make_harness(settings):
                             dlq=DeadLetterPublisher(fjs, s.nats_dlq_subject, 1),
                             alerter=alerter, llm_semaphore=semaphore, slot_pool=slot_pool, quota=quota,
                             handoff_js=handoff_js,
+                            events=EventPublisher(fjs, enabled=s.events_enabled, source="ai_worker",
+                                                  worker_id=s.worker_id, backend_id=s.backend_id),
                             **({"clock": clock} if clock is not None else {}))
         return Harness(proc, kv, fjs, llm, alerter, store)
 

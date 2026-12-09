@@ -54,8 +54,9 @@ Setiap keputusan di bawah menyebut rujukannya. Pola tanpa rujukan tidak dipakai.
 - Default `EVENTS_ENABLED=false` (tanpa fitur = perilaku V3 persis).
 - Job duplikat yang dijawab dari hasil lama (`_replay_completed`) **tidak** menerbitkan `completed` lagi.
 - `ai_worker` dan `agent_runner` sama-sama menerbitkan event.
-- **ACL NATS (aturan D11):** user `aiq-worker` dan `agent-runner` mendapat izin publish `ai.events.job.>` saja;
-  pembaca event (Supervisor/ALC) memakai user sendiri dengan izin subscribe/consumer `AI_EVENTS`.
+- **ACL NATS (aturan D11):** user `aiq-worker` dan `agent-runner` mendapat izin publish `ai.events.job.>` (+
+  `STREAM.INFO.AI_EVENTS`) saja, tidak membuat stream; stream dibuat admin (`scripts/ensure_events_stream.py`).
+  Pembaca event (Supervisor/ALC) nanti memakai user sendiri dengan izin consumer `AI_EVENTS`.
 
 ### 3. Registry `AI_WORKERS`
 
@@ -68,10 +69,17 @@ Setiap keputusan di bawah menyebut rujukannya. Pola tanpa rujukan tidak dipakai.
 | Data | Batas |
 |---|---|
 | Stream `AI_JOBS` (job + `jobs.ai.completed`) | seperti sekarang |
-| DLQ `jobs.ai.dlq`, `jobs.agent.dlq` | umur 30 hari |
+| DLQ `jobs.ai.dlq`, `jobs.agent.dlq` | target 30 hari — **ditunda** (lihat di bawah) |
 | KV `AI_JOB_STATE` | TTL 7 hari (sudah ada) |
 | KV `AI_WORKERS` | TTL 1 hari |
 | Stream `AI_EVENTS` | 7 hari / 1 GB, `discard=old` |
+
+DLQ tinggal di stream `AI_JOBS` bersama job, dan JetStream tidak punya `max_age` per subject. Batas 30 hari
+butuh TTL per pesan (header `Nats-TTL`, NATS ≥ 2.11, ADR-43 NATS) yang mewajibkan `allow_msg_ttl` di stream
+`AI_JOBS` — perubahan stream produksi yang tidak bisa dibatalkan. Publish dengan `Nats-TTL` ke stream tanpa
+opsi itu ditolak server, sehingga DLQ bisa gagal terbit. Karena itu retensi DLQ dikerjakan terpisah sebagai
+langkah operasional berizin (aktifkan `allow_msg_ttl` dulu, baru worker mengirim `Nats-TTL`). Saat ini
+`AI_JOBS` ±10 MB / 1,5 rb pesan, jadi belum mendesak. KV `AI_WORKERS` sudah ber-TTL 1 hari sejak V2.
 
 ### 5. Cancel (kontrak untuk Langkah 8b)
 
