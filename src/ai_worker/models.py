@@ -215,6 +215,15 @@ class JobStatus(StrEnum):
     RETRY_WAIT = "retry_wait"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"  # V4 8b (ADR 0001 §5): dibatalkan atas permintaan; tidak masuk DLQ
+
+
+class CancelRequest(BaseModel):
+    """Permintaan cancel yang dicatat di KV (sumber kebenaran). Sinyal `ai.control.cancel` hanya mempercepat."""
+
+    reason: str = Field(max_length=200)
+    by: str = Field(max_length=64)  # nama klien / service pembatal (audit)
+    at: datetime = Field(default_factory=utcnow)
 
 
 class JobState(BaseModel):
@@ -237,6 +246,8 @@ class JobState(BaseModel):
     escalated_to: str | None = None
     escalate_reason: str | None = None
     local_attempts: int | None = None
+    # V4 8b: diisi pembatal saat job PROCESSING; worker pemilik menghentikan job di renew/sinyal berikutnya.
+    cancel_requested: CancelRequest | None = None
 
     @field_validator("status", mode="before")
     @classmethod

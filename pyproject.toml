@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-queue-worker"
-version = "3.7.1"
+version = "3.8.0"
 description = "Async NATS JetStream worker that forwards AI jobs to a local llama.cpp server"
 requires-python = ">=3.11"
 license = "Apache-2.0"

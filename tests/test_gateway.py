@@ -163,7 +163,7 @@ async def test_shutdown_answers_pending_long_poll_with_202():
 
 async def test_unknown_status_from_newer_worker_is_returned_raw(gw):
     client, store, _ = gw
-    await store._kv.create("job-x", b'{"status": "cancelled", "worker_id": "w", "attempts": 1}')
+    await store._kv.create("job-x", b'{"status": "paused", "worker_id": "w", "attempts": 1}')
     resp = await client.get("/v1/jobs/job-x", headers=AUTH)
     body = await resp.json()
-    assert resp.status == 202 and body["status"] == "cancelled"  # bukan terminal bagi gateway v1
+    assert resp.status == 202 and body["status"] == "paused"  # status versi lain: bukan terminal

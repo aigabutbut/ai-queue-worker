@@ -143,7 +143,9 @@ configs:
                 ]
                 deny: $$JS_DENY
               }
-              subscribe: { allow: ["_INBOX.>", "$$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.AI_JOBS.>"] }
+              # Sinyal cancel (V4 8b): hanya dengar; keputusan tetap dari KV.
+              subscribe: { allow: ["_INBOX.>", "$$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.AI_JOBS.>",
+                                   "ai.control.cancel"] }
             } }
 
           # Gateway HTTP ai-queue-worker: memasukkan job (bukan hasil/DLQ), membaca status & hasil.
@@ -151,6 +153,8 @@ configs:
               publish: {
                 allow: [
                   "jobs.ai.>", "$$JS.API.INFO", "$$JS.API.STREAM.NAMES",
+                  # Cancel job (V4 8b): sinyal cepat; status ditulis ke KV AI_JOB_STATE (izin di bawah).
+                  "ai.control.cancel",
                   "$$JS.API.STREAM.INFO.AI_JOBS", "$$JS.API.STREAM.MSG.GET.AI_JOBS",
                   "$$JS.API.DIRECT.GET.AI_JOBS", "$$JS.API.DIRECT.GET.AI_JOBS.>",
                   "$$JS.API.STREAM.INFO.KV_AI_JOB_STATE", "$$JS.API.DIRECT.GET.KV_AI_JOB_STATE.>",

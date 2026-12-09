@@ -134,6 +134,8 @@ class Worker:
                 if isinstance(reporter, GatusReporter):
                     self._aux_tasks.append(asyncio.create_task(reporter.run(self.stop_event), name="gatus-push"))
             await self._subscribe_advisories()
+            if self.s.cancel_enabled:
+                await self._subscribe_cancel()
             log.info("worker siap", extra={
                 "subject": self.s.nats_subject, "durable": self.s.nats_durable,
                 "worker_concurrency": self.s.worker_concurrency,
@@ -370,6 +372,23 @@ class Worker:
                                 f"🚨 Pesan stream_seq={data.get('stream_seq')} mencapai batas delivery.")
 
         await self.nc.subscribe(subject, cb=on_advisory)
+
+    async def _subscribe_cancel(self) -> None:
+        """Sinyal cepat `ai.control.cancel` (core NATS, boleh hilang). Keputusan tetap dari KV (check_cancel)."""
+        assert self.nc is not None
+
+        async def on_cancel(msg) -> None:
+            try:
+                job_id = json.loads(msg.data).get("job_id")
+            except (ValueError, AttributeError):
+                return
+            if isinstance(job_id, str) and self.processor is not None:
+                task = asyncio.create_task(self.processor.check_cancel(job_id), name="cancel-check")
+                self._aux_tasks.append(task)
+                task.add_done_callback(lambda t: t in self._aux_tasks and self._aux_tasks.remove(t))
+
+        await self.nc.subscribe(self.s.nats_cancel_subject, cb=on_cancel)
+        log.info("mendengarkan sinyal cancel", extra={"subject": self.s.nats_cancel_subject})
 
     # ------------------------------------------------------------------ loop
     async def _consume_loop(self) -> None:

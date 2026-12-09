@@ -58,3 +58,11 @@ class EscalationDueError(WorkerError):
     def __init__(self, message: str, *, after_s: float) -> None:
         super().__init__(message)
         self.after_s = after_s
+
+
+class JobCancelledError(WorkerError):
+    """Job dibatalkan atas permintaan (KV `cancel_requested`), bukan karena shutdown atau kegagalan."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason

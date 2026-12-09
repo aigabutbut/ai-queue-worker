@@ -148,9 +148,15 @@ class FakeLLM:
         self.behaviours = list(behaviours)
         self.calls = 0
         self.healthy = True
+        self.processing: list[int] | None = None  # jawaban berurutan GET /slots (slot is_processing)
 
     async def health_check(self) -> bool:
         return self.healthy
+
+    async def processing_slots(self) -> int | None:
+        if self.processing is None:
+            return None
+        return self.processing.pop(0) if self.processing else 0
 
     async def chat(self, job) -> LLMResponse:
         self.calls += 1
