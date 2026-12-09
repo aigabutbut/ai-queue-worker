@@ -110,6 +110,10 @@ stream_sequence, original_payload, failed_at`.
   saat start.
 - **Urutan DLQ:** publish DLQ → tunggu PubAck → KV `failed` → `term()`. Jika publish DLQ gagal, pesan
   **tidak** di-term (di-`nak`) dan alert dikirim.
+- **Job yang ditolak sebelum diklaim** (`invalid_job`, `wrong_route`, `policy_violation`): status KV `queued`
+  dari gateway diganti `failed` (CAS), jadi `GET /v1/jobs/{id}` langsung terminal dan klien tidak menunggu
+  sampai timeout. Status lain (milik worker lain) tidak pernah ditimpa, dan job tanpa status tidak dibuatkan.
+  Untuk `invalid_job`, `job_id` di DLQ diisi bila payload masih JSON dengan `job_id` sah.
 - Advisory `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<durable>` di-log + alert sebagai jaring
   pengaman.
 

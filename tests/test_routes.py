@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from ai_worker.errors import StartupError
 from ai_worker.gateway import Gateway
-from ai_worker.models import parse_job
+from ai_worker.models import JobState, JobStatus, parse_job
 from ai_worker.routes import RouteError, RouteTable, subject_matches
 from ai_worker.state import JobStateStore
 from ai_worker.worker import Worker
@@ -206,6 +206,15 @@ async def test_wrong_route_goes_to_dlq(make_harness):
     await h.processor.handle(msg)
     assert msg.actions == [("term", None)] and h.llm.calls == 0
     assert h.js.on(s.nats_dlq_subject)[0]["reason"] == "wrong_route"
+
+
+async def test_wrong_route_marks_gateway_queued_state_failed(make_harness):
+    s = make_settings(routes_json=json.dumps(TABLE), nats_subject="jobs.ai.kind.coding")
+    h = make_harness(ok_response(), settings_obj=s)
+    await h.store.claim("job-1", JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
+    await h.processor.handle(FakeMsg(job(schema_version=2, kind="analysis"), subject="jobs.ai.kind.coding"))
+    st, _ = await h.store.get("job-1")
+    assert st.status == JobStatus.FAILED and st.error.startswith("wrong_route:")
 
 
 async def test_own_route_and_kindless_jobs_are_processed(make_harness, tmp_path):

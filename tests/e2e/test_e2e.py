@@ -109,6 +109,22 @@ async def test_invalid_payload_goes_to_dlq(bus: Bus) -> None:
     assert bus.dlq_for(None)[0]["reason"] == "invalid_job"
 
 
+
+async def test_invalid_job_with_gateway_queued_state_becomes_failed(bus: Bus) -> None:
+    # Gateway menulis "queued" lalu publish; worker menolak payload → status KV harus "failed", bukan tetap "queued".
+    kv = await bus.js.key_value("AI_JOB_STATE")
+    await kv.create("e2e-bad-q", json.dumps({"status": "queued", "worker_id": "gateway"}).encode())
+    await bus.publish({"job_id": "e2e-bad-q", "prompt": 123}, msg_id="bad-q-1")
+    assert await wait_for(lambda: bus.dlq_for("e2e-bad-q"), 10)
+    assert bus.dlq_for("e2e-bad-q")[0]["reason"] == "invalid_job"
+    for _ in range(25):  # tulis KV terjadi setelah DLQ terbit
+        if (await bus.kv_state("e2e-bad-q"))["status"] == "failed":
+            break
+        await asyncio.sleep(0.2)
+    state = await bus.kv_state("e2e-bad-q")
+    assert state["status"] == "failed" and state["error"].startswith("invalid_job:")
+
+
 async def test_empty_answer_from_token_budget_goes_to_dlq(stack: Stack, bus: Bus) -> None:
     await bus.publish({"job_id": "e2e-emptylen", "prompt": "EMPTYLEN", "params": {"max_tokens": 32}})
     assert await wait_for(lambda: bus.dlq_for("e2e-emptylen"), 15)
