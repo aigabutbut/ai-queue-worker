@@ -137,6 +137,9 @@ bertindak bila KV-nya sendiri meminta. Shutdown yang terjadi setelah cancel dimi
   metrics sengaja tanpa auth. Leader tunggal memakai `KvLease` (bucket `AI_SUPERVISOR`, TTL 3× interval).
   Supervisor membaca daftar key KV lewat `STREAM.INFO` + filter subject (bukan `kv.keys()`), sehingga user NATS-nya
   tidak perlu izin membuat consumer di bucket milik worker.
+- **9-2 (v3.11.0):** satu aksi tulis, `POST /v1/dlq/replay` (dry-run default, `SUPERVISOR_ACTIONS_ENABLED`
+  default mati, audit di log). Event `ai.events.supervisor.*` dan lepas slot manual tidak dibuat (belum ada
+  pembaca event; worker sudah mengambil alih slot kedaluwarsa).
 
 ### 7. Backend cloud dan batas sistem (dari rencana hybrid r4)
 

@@ -20,6 +20,7 @@ from ai_worker.log import setup_logging
 from ai_worker.natsauth import auth_options
 
 from . import metrics
+from .actions import Actions
 from .config import SupervisorSettings
 from .http import SupervisorApi
 from .service import GatusPush, Supervisor
@@ -61,11 +62,12 @@ async def serve(s: SupervisorSettings) -> int:
                                  quota_kv=await _bucket(js, s.nats_quota_bucket), http=http)
         gatus = GatusPush(s, http) if s.gatus_url else None
         sup = Supervisor(s, source, gatus=gatus, backends_kv=backends_kv, lease_kv=lease_kv)
-        runner = web.AppRunner(SupervisorApi(sup, s).app(), access_log=None)
+        runner = web.AppRunner(SupervisorApi(sup, s, actions=Actions(s, js, state_kv=lease_kv)).app(), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, s.http_host, s.http_port).start()
         log.info("supervisor siap", extra={"port": s.http_port, "interval": s.supervisor_interval,
-                                           "backends": sorted(source.backends), "write_backends": s.write_backends})
+                                           "backends": sorted(source.backends), "write_backends": s.write_backends,
+                                           "actions_enabled": s.supervisor_actions_enabled})
         await sup.run(stop)
         await runner.cleanup()
     finally:
