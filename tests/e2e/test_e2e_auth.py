@@ -141,7 +141,7 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
     sup_routes = {**ROUTES, "kosong": {"subject": "jobs.ai.kind.kosong", "backend_id": "b1"}}
     sup_env = {**base, "SUPERVISOR_ID": "auth-sup", "ROUTES_JSON": json.dumps(sup_routes),
                "SUPERVISOR_API_KEY": SUPERVISOR_KEY, "HTTP_PORT": str(sup_port), "METRICS_PORT": "0",
-               "SUPERVISOR_INTERVAL": "5", "WRITE_BACKENDS": "true",
+               "SUPERVISOR_INTERVAL": "5", "WRITE_BACKENDS": "true", "SUPERVISOR_ACTIONS_ENABLED": "true",
                "BACKENDS_JSON": json.dumps({"b1": {"url": f"http://127.0.0.1:{stack.llama_port}"}}),
                **login("supervisor")}
     proc = stack._spawn([sys.executable, "-m", "ai_supervisor"], "auth-supervisor.log", env=sup_env)
@@ -340,6 +340,47 @@ async def test_supervisor_reads_fleet_with_own_user(stack: AuthStack, services) 
     assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
 
 
+def supervisor_replay(port: int, body: dict) -> tuple[int, dict]:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/dlq/replay", method="POST",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {SUPERVISOR_KEY}",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+async def test_supervisor_replays_dlq_with_new_job_id(stack: AuthStack, services) -> None:
+    """V4 9-2: dry-run tidak mengirim apa pun; replay nyata = job_id baru yang benar-benar diproses worker."""
+    before = len(stack.violations())
+    letter = {"schema_version": 1, "job_id": "auth-rp-1", "reason": "llm_error", "error": "uji", "attempts": 3,
+              "delivery_count": 3, "worker_id": "auth-general", "original_subject": "jobs.ai.process",
+              "stream_sequence": None, "original_payload": json.dumps({"job_id": "auth-rp-1", "prompt": "ulang"})}
+    admin = await connect(stack, "admin")
+    try:
+        await admin.jetstream().publish("jobs.ai.dlq", json.dumps(letter).encode())
+    finally:
+        await admin.close()
+    port = services["supervisor"].port
+    status, body = await asyncio.to_thread(supervisor_replay, port, {"job_ids": ["auth-rp-1"]})
+    assert status == 200 and body["dry_run"] is True, body
+    assert [(i["new_job_id"], i["skip"]) for i in body["items"]] == [("rp-1-auth-rp-1", None)]
+    assert (await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/rp-1-auth-rp-1"))[0] == 404
+    status, body = await asyncio.to_thread(supervisor_replay, port,
+                                           {"job_ids": ["auth-rp-1"], "dry_run": False, "by": "e2e"})
+    assert status == 200 and body["items"][0]["published"] is True, body
+    result: dict = {}
+    for _ in range(60):
+        _, result = await asyncio.to_thread(stack.gateway, "GET", "/v1/jobs/rp-1-auth-rp-1")
+        if result.get("status") == "completed":
+            break
+        await asyncio.sleep(0.5)
+    assert result.get("status") == "completed" and result["result"]["output"], result
+    assert stack.violations()[before:] == [], "\n".join(stack.violations()[before:])
+
+
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:
     cases = [  # (user, subject yang tidak boleh di-publish)
         ("gateway", "jobs.ai.completed"), ("gateway", "jobs.ai.dlq"), ("gateway", "jobs.agent.run"),
@@ -349,7 +390,8 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         ("runner_gw", "jobs.agent.completed"),
         ("gateway", "ai.events.job.completed"), ("runner_gw", "ai.events.job.completed"),
         ("worker", "ai.events.other"), ("worker", "ai.control.cancel"), ("runner", "ai.control.cancel"),
-        ("supervisor", "jobs.ai.process"), ("supervisor", "$KV.AI_JOB_STATE.x"), ("supervisor", "$KV.AI_WORKERS.x"),
+        ("supervisor", "jobs.ai.dlq"), ("supervisor", "jobs.ai.completed"), ("supervisor", "$KV.AI_JOB_STATE.x"),
+        ("supervisor", "$KV.AI_WORKERS.x"),
         ("supervisor", "ai.control.cancel"),
     ]
     for role, subject in cases:

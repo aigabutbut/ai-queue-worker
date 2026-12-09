@@ -56,6 +56,7 @@ class SupervisorSettings(BaseSettings):
     stream_fill_ratio: float = Field(default=0.8, gt=0, le=1)
     quota_alert_ratio: float = Field(default=0.8, gt=0, le=1)
     write_backends: bool = False  # tulis KV AI_BACKENDS (dipakai eskalasi on_down 13.6)
+    supervisor_actions_enabled: bool = False  # 9-2: replay DLQ nyata (dry_run selalu boleh)
 
     # --- HTTP + metrics + Gatus ----------------------------------------------------------
     supervisor_api_key: SecretStr  # wajib (ADR 0001 §6): /v1/fleet memuat job_id

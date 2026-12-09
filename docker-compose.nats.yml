@@ -200,9 +200,13 @@ configs:
 
           # Supervisor (V4 Langkah 9): BACA status armada (registry, consumer, DLQ, slot, kuota, stream event);
           # tulis hanya bucket miliknya sendiri (leader lease AI_SUPERVISOR, status backend AI_BACKENDS).
+          # 9-2: replay DLQ = baca pesan DLQ (MSG.GET) + publish job ke subject rute (bukan DLQ/completed).
+          # shortcut: subject rute di-allow satu per satu; rute dengan subject di luar pola ini butuh baris baru.
           { user: "aiq-supervisor", password: $$NATS_SUPERVISOR_PASSWORD, permissions: {
               publish: {
                 allow: [
+                  "jobs.ai.process", "jobs.ai.heavy", "jobs.ai.kind.>", "jobs.ai.cloud.>",
+                  "$$JS.API.STREAM.MSG.GET.AI_JOBS",
                   "$$JS.API.INFO", "$$JS.API.STREAM.INFO.AI_JOBS", "$$JS.API.STREAM.INFO.AI_EVENTS",
                   "$$JS.API.CONSUMER.LIST.AI_JOBS",
                   "$$JS.API.STREAM.INFO.KV_AI_WORKERS", "$$JS.API.DIRECT.GET.KV_AI_WORKERS.>",

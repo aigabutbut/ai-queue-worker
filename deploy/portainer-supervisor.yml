@@ -8,6 +8,7 @@
 #   NATS_SUPERVISOR_PASSWORD (user aiq-supervisor; isi juga di stack NATS, lalu redeploy stack NATS)
 # Opsional: BACKENDS_JSON='{"<backend_id>": {"url": "http://host:port", "health_path": "/health"}}',
 #   GATUS_URL + GATUS_TOKEN (external endpoint GATUS_EXTERNAL_KEY, default vm-docker_ai-supervisor),
+#   SUPERVISOR_ACTIONS_ENABLED=true (replay DLQ nyata lewat POST /v1/dlq/replay; dry-run selalu boleh),
 #   WRITE_BACKENDS=true (tulis KV AI_BACKENDS untuk eskalasi on_down 13.6), SUPERVISOR_INTERVAL (30),
 #   BACKLOG_THRESHOLD (20) / BACKLOG_MINUTES (10), DLQ_ALERT_MINUTES (30), ORPHAN_SLOT_SECONDS (120),
 #   SUPERVISOR_HTTP_PORT (8092), SUPERVISOR_METRICS_PORT (9120).
