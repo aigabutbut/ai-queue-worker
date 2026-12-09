@@ -196,7 +196,7 @@ class Gateway:
         return target.subject, job.model_copy(update={
             "schema_version": 3, "kind": state.escalated_to, "escalated_from": state.escalated_from,
             "escalate_reason": state.escalate_reason, "local_attempts": state.local_attempts,
-            "routing": Routing(escalate_on_fail=False)})
+            "routing": Routing(escalate_on_fail=False), "model": None})  # model lokal tidak berlaku di cloud
 
     async def submit(self, request: web.Request) -> web.Response:
         wait = self._wait_param(request)
