@@ -8,6 +8,7 @@ mode open menerima klien yang sudah membawa kredensial (urutan rollout aman). Ja
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -26,8 +27,12 @@ from e2e_stack import NATS_PASSWORDS, PROJECT_SRC, AuthStack, WorkerProc, find_n
 NATS_BIN = find_nats_server()
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 ROUTES = {"general": {"subject": "jobs.ai.process", "backend_id": "b1"},
-          "analysis": {"subject": "jobs.ai.kind.analysis", "backend_id": "b1"}}
+          "analysis": {"subject": "jobs.ai.kind.analysis", "backend_id": "b1"},
+          # Langkah 13.5: rute cloud ber-kuota 1/hari (backend = fake llama yang sama).
+          "cloud-analysis": {"subject": "jobs.ai.cloud.analysis", "backend_id": "cloud-b", "provider": "cloud",
+                             "data_class": "normal", "cloud_quota": {"per_day": 1}}}
 RUNNER_KEY = "runner-e2e"
+CLOUD_KEY = "cloud-e2e"
 
 pytestmark = [
     pytest.mark.e2e,
@@ -94,7 +99,16 @@ async def services(stack: AuthStack) -> AsyncIterator[dict[str, WorkerProc]]:
         **common, **login("worker"))
     assert await procs["worker"].wait_ready(), procs["worker"].log
     assert await procs["route"].wait_ready(), procs["route"].log
-    procs["gateway"] = stack.start_gateway("auth-gateway", **common, **login("gateway"))
+    procs["cloud"] = stack.start_worker(
+        "auth-cloud", **{**common, "BACKEND_ID": "cloud-b", "SLOT_POOL_ENABLED": "false"}, WORKER_ID="auth-cloud",
+        WORKER_ROUTE="cloud-analysis", NATS_SUBJECT="jobs.ai.cloud.analysis", NATS_DURABLE="auth-cloud",
+        LLM_PROVIDER="cloud", METRICS_PORT=str(free_port()), ALIVE_FILE=str(stack.workdir / "cloud.alive"),
+        **login("worker"))
+    assert await procs["cloud"].wait_ready(), procs["cloud"].log
+    clients = {"e2e-cloud": {"key_sha256": hashlib.sha256(CLOUD_KEY.encode()).hexdigest(),
+                             "kinds": ["cloud-analysis"]}}
+    procs["gateway"] = stack.start_gateway("auth-gateway", **common, GATEWAY_CLIENTS_JSON=json.dumps(clients),
+                                           **login("gateway"))
     assert await procs["gateway"].wait_ready(marker="gateway siap"), procs["gateway"].log
 
     runner_gw_port = free_port()
@@ -156,6 +170,33 @@ async def test_services_run_with_own_users_without_violations(stack: AuthStack, 
     await admin.close()
 
     assert stack.violations() == [], "\n".join(stack.violations())
+
+
+async def test_cloud_quota_with_own_users(stack: AuthStack, services) -> None:
+    """13.5: worker cloud membuat & menulis KV AI_CLOUD_QUOTA, gateway membacanya, job ke-2 hari itu → DLQ."""
+    def cloud_job(job_id: str) -> dict:
+        return {"schema_version": 3, "job_id": job_id, "prompt": "ringkas", "kind": "cloud-analysis",
+                "data_class": "normal"}
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=30", cloud_job("auth-cloud-1"),
+                                           CLOUD_KEY)
+    assert status == 200 and body["status"] == "completed", (body, services["cloud"].log)
+    assert body["result"]["worker_id"] == "auth-cloud"
+    status, body = await asyncio.to_thread(stack.gateway, "POST", "/v1/jobs?wait=30", cloud_job("auth-cloud-2"),
+                                           CLOUD_KEY)
+    assert body["status"] == "failed" and "cloud_quota_exhausted" in body.get("error", ""), \
+        (body, services["cloud"].log)
+    status, body = await asyncio.to_thread(stack.gateway, "GET", "/v1/routes")
+    quota = {r["kind"]: r for r in body["routes"]}["cloud-analysis"]["quota_today"]
+    assert quota is not None and quota["used"] == 1 and quota["remaining"] == 0, (body, services["gateway"].log)
+    assert stack.violations() == [], "\n".join(stack.violations())
+
+    # Gateway hanya membaca: menulis KV kuota ditolak.
+    errors: list[str] = []
+    nc = await connect(stack, "gateway", errors)
+    await nc.publish("$KV.AI_CLOUD_QUOTA.cloud-analysis.20991231", b"{}")
+    await nc.flush()
+    assert await wait_for(lambda: any("permissions violation" in e.lower() for e in errors), 3), errors
+    await nc.close()
 
 
 async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> None:

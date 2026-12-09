@@ -26,6 +26,7 @@ from .gate import LLMGate
 from .llm_client import LlamaClient
 from .natsauth import auth_options
 from .processor import JobProcessor
+from .quota import QUOTA_TTL_SECONDS, CloudQuotaStore
 from .registry import InstanceRegistry
 from .sinks import build_sink
 from .slots import SlotPool
@@ -113,6 +114,7 @@ class Worker:
                 alerter=self.alerter,
                 gate=self.gate,
                 slot_pool=self.slot_pool,
+                quota=await self._quota_store(self.js),
             )
             self._aux_tasks.append(asyncio.create_task(self._health_loop(), name="llm-health"))
             self._aux_tasks.append(asyncio.create_task(
@@ -250,6 +252,28 @@ class Worker:
                 storage=StorageType.FILE,
                 description="ai-queue-worker instance registry",
             )
+
+    async def _quota_store(self, js: JetStreamContext) -> CloudQuotaStore | None:
+        """KV kuota cloud hanya untuk worker yang melayani rute ber-`cloud_quota` (13.5)."""
+        served = self.s.served_kind
+        table = self.s.route_table
+        route = table.get(served) if served is not None and table else None
+        if route is None or route.cloud_quota is None:
+            return None
+        try:
+            kv = await js.key_value(self.s.nats_quota_bucket)
+        except BucketNotFoundError:
+            log.info("membuat KV bucket kuota cloud", extra={"bucket": self.s.nats_quota_bucket})
+            kv = await js.create_key_value(
+                bucket=self.s.nats_quota_bucket,
+                history=1,
+                ttl=QUOTA_TTL_SECONDS,
+                storage=StorageType.FILE,
+                description="ai-queue-worker cloud quota reservations (per kind per day)",
+            )
+        log.info("kuota cloud aktif", extra={"kind": served, "per_day": route.cloud_quota.per_day,
+                                             "tz": self.s.quota_tz})
+        return CloudQuotaStore(kv, self.s.quota_tz)
 
     async def _ensure_slots_kv(self, js: JetStreamContext):
         try:

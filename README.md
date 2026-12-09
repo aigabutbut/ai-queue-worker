@@ -221,6 +221,8 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `SLOT_POOL_ENABLED` | `false` | `false` = perilaku v1 (fetch `batch=free` + semaphore lokal) |
 | `BACKEND_ID` | — | wajib bila slot pool aktif |
 | `NATS_SLOTS_BUCKET` | `AI_LLM_SLOTS` | KV bucket slot |
+| `NATS_QUOTA_BUCKET` | `AI_CLOUD_QUOTA` | KV kuota harian rute cloud (dibuat worker rute ber-`cloud_quota`) |
+| `QUOTA_TZ` | `Asia/Jakarta` | zona waktu pergantian hari kuota cloud |
 | `LLM_BACKEND_SLOTS` | kosong | kapasitas backend; kosong = `GET /slots`, lalu 1 |
 | `LLM_HEALTH_PATH` | `/health` | path health backend (gate dibuka hanya oleh 200) |
 | `LLM_503_IS_LOADING` | `true` | 503 = backend memuat model (ditunda, tidak dihitung); `false` untuk proxy cloud |
@@ -314,7 +316,15 @@ mati). Sampai itu, field ini hanya divalidasi dan ditampilkan di `GET /v1/routes
 - **Rute** (gagal start bila salah): `escalate` hanya di rute lokal ber-`data_class: normal`; `to_kind` wajib rute
   cloud dengan `task` sama dan tanpa `escalate` sendiri (tanpa rantai); `on` ⊆ `timeout`, `length` (tanpa ganda);
   `after_s` > 0; `on_down_s` diterima tapi belum aktif (13.6, log peringatan). `cloud_quota.per_day` ≥ 1 hanya di
-  rute cloud (dipakai 13.5).
+  rute cloud.
+- **Kuota cloud (13.5):** worker rute ber-`cloud_quota` memesan 1 unit di KV `AI_CLOUD_QUOTA` (key
+  `<kind>.<YYYYMMDD>`, hari menurut `QUOTA_TZ`) **setelah** klaim job dan gate backend, tepat sebelum memanggil
+  cloud. Kuota habis → DLQ `cloud_quota_exhausted` (status `failed`). Konservatif: yang dihitung reservasi, bukan
+  panggilan sukses, dan reservasi tidak pernah dikembalikan (paling banyak bocor 1 unit per job yang gagal). Job yang
+  sama tidak pernah dihitung dua kali (redelivery, hand-off 13.4). KV tidak terbaca → job ditunda tanpa menghitung
+  percobaan (tidak memanggil cloud tanpa reservasi). `GET /v1/routes` menampilkan `quota_today`
+  (`used`, `remaining`, `reserved_unconsumed`; `null` bila bucket belum ada). Metrik `ai_cloud_quota_used`,
+  `ai_cloud_quota_reserved_unconsumed`, `ai_cloud_quota_exhausted_total` (label `kind`).
 - **Worker rute itu saja:** `escalate.after_s` < `JOB_TIMEOUT`, dan `on` berisi `timeout` butuh
   `LLM_CANCEL_VERIFIED=true` (pemilik menyatakan backend berhenti generate saat klien memutus koneksi, fakta F8),
   agar GPU lokal tidak terus bekerja sementara cloud mengerjakan job yang sama.
@@ -433,8 +443,8 @@ pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 1
 | User | Env kata sandi (stack NATS) | Dipakai oleh | Boleh publish | Tidak boleh |
 |---|---|---|---|---|
 | `aiq-admin` | `NATS_ADMIN_PASSWORD` | skrip operasional (`drain_v2_to_v1.py`, `resilience_homelab.py`, `publish_job.py`) | semua | — |
-| `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
-| `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE` | `jobs.ai.completed`, `jobs.ai.dlq`, hapus/purge |
+| `aiq-worker` | `NATS_WORKER_PASSWORD` | semua worker & rute | `jobs.ai.completed`, `jobs.ai.dlq`, API JetStream untuk `AI_JOBS` dan KV `AI_JOB_STATE` / `AI_WORKERS` / `AI_LLM_SLOTS` / `AI_CLOUD_QUOTA` | `jobs.ai.process`/rute lain, apa pun milik agent, hapus/purge stream & consumer |
+| `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE`, baca KV `AI_CLOUD_QUOTA` | `jobs.ai.completed`, `jobs.ai.dlq`, tulis KV kuota, hapus/purge |
 | `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE` | `jobs.ai.>`, KV milik worker, hapus/purge |
 | `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE` | hasil/DLQ, `jobs.ai.>` |
 
@@ -622,6 +632,7 @@ src/ai_worker/
   state.py       JobStateStore (JetStream KV, CAS)
   registry.py    registry instance (KV AI_WORKERS)
   slots.py       slot pool backend lintas instance (KV AI_LLM_SLOTS)
+  quota.py       kuota harian rute cloud (KV AI_CLOUD_QUOTA, reservasi CAS)
   sinks.py       FileSink (atomik) / NatsSink (PubAck)
   dlq.py         DeadLetterPublisher
   alerter.py     TelegramAlerter

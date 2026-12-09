@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     slot_pool_enabled: bool = False
     backend_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
     nats_slots_bucket: str = "AI_LLM_SLOTS"
+    # Kuota harian rute cloud (`cloud_quota` di ROUTES_JSON, Langkah 13.5). Hari dihitung di zona QUOTA_TZ.
+    nats_quota_bucket: str = "AI_CLOUD_QUOTA"
+    quota_tz: str = "Asia/Jakarta"
     llm_backend_slots: int | None = Field(default=None, ge=1, le=64)  # kosong = GET /slots, lalu 1
     slot_lease_seconds: float | None = Field(default=None, gt=0)  # kosong = max(30, 3 × heartbeat)
     slot_poll_interval: float = Field(default=1.0, gt=0, le=30)
@@ -170,6 +173,16 @@ class Settings(BaseSettings):
         v = v.upper()
         if v not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError(f"LOG_LEVEL tidak valid: {v}")
+        return v
+
+    @field_validator("quota_tz")
+    @classmethod
+    def _valid_tz(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"QUOTA_TZ tidak dikenal: {v!r}") from exc
         return v
 
     @field_validator("llm_base_url")

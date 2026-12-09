@@ -44,6 +44,7 @@ from .errors import ClaimConflictError, InvalidJobError
 from .log import setup_logging
 from .models import V2_FIELDS, V3_FIELDS, WORKER_ONLY_FIELDS, JobRequest, JobResult, JobState, JobStatus, parse_job
 from .natsauth import auth_options
+from .quota import CloudQuotaStore
 from .routes import Route
 from .sinks import JetStreamPublisher
 from .state import JobStateStore
@@ -84,6 +85,7 @@ class Gateway:
         self.store = store
         self.js = js
         self._health = health  # callable -> bool (koneksi NATS)
+        self._quota: CloudQuotaStore | None = None  # dibuat malas: bucket dibuat worker cloud
         # Di-set saat gateway dimatikan: long-poll segera dijawab dengan status terakhir.
         self.stopping = asyncio.Event()
 
@@ -130,8 +132,24 @@ class Gateway:
         table = self.s.route_table
         if table is None:
             return web.json_response({"routing": False, "default_kind": None, "routes": []})
-        return web.json_response({"routing": True, "default_kind": self.s.default_kind,
-                                  "routes": table.public_view()})
+        view = table.public_view()
+        for item in view:
+            if item.get("cloud_quota"):
+                item["quota_today"] = await self._quota_today(item["kind"], item["cloud_quota"]["per_day"])
+        return web.json_response({"routing": True, "default_kind": self.s.default_kind, "routes": view})
+
+    async def _quota_today(self, kind: str, per_day: int) -> dict[str, Any] | None:
+        """Sisa kuota cloud hari ini (13.5); None = KV kuota belum ada / tidak terbaca (gateway hanya membaca)."""
+        try:
+            if self._quota is None:
+                kv = await asyncio.wait_for(self.js.key_value(self.s.nats_quota_bucket), 2)
+                self._quota = CloudQuotaStore(kv, self.s.quota_tz)
+            usage = await asyncio.wait_for(self._quota.usage(kind), 2)
+        except Exception as exc:
+            log.info("kuota cloud tidak terbaca", extra={"kind": kind, "error": repr(exc)})
+            return None
+        return {"day": usage["day"], "used": usage["used"], "remaining": max(0, per_day - usage["used"]),
+                "reserved_unconsumed": usage["reserved_unconsumed"]}
 
     def _route_for(self, job: JobRequest) -> tuple[str, str | None, Route | None]:
         """(subject, kind, rute) tujuan job. ValueError = kind tidak bisa dirutekan (→ 400)."""

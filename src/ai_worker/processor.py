@@ -29,6 +29,7 @@ from .config import Settings
 from .dlq import DeadLetterPublisher
 from .errors import (
     ClaimConflictError,
+    CloudQuotaExhaustedError,
     InvalidJobError,
     JobTimeoutError,
     LLMQueueTimeoutError,
@@ -40,6 +41,7 @@ from .heartbeat import Heartbeat
 from .llm_client import EmbeddingResponse, LLMResponse
 from .log import bind, unbind
 from .models import JOB_ID_PATTERN, DeadLetter, JobRequest, JobResult, JobState, JobStatus, ResultRef, parse_job, utcnow
+from .quota import CloudQuotaStore, QuotaUnavailableError
 from .sinks import ResultSink
 from .slots import Slot, SlotPool
 from .state import JobStateStore
@@ -98,6 +100,7 @@ class JobProcessor:
         llm_semaphore: asyncio.Semaphore | None = None,
         gate: LLMGate | None = None,
         slot_pool: SlotPool | None = None,
+        quota: CloudQuotaStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._s = settings
@@ -110,6 +113,7 @@ class JobProcessor:
         self._llm_sem = llm_semaphore or asyncio.Semaphore(settings.llm_max_concurrency)
         self.gate = gate or LLMGate()
         self._slots = slot_pool
+        self._quota = quota
         self._active_jobs: set[str] = set()
 
     @property
@@ -250,6 +254,13 @@ class JobProcessor:
             owned = await self._release(lease, attempts - 1, str(exc), timeouts)
             await msg.nak(delay=self._s.nak_delay(1) if owned else None)
             return
+        except CloudQuotaExhaustedError as exc:
+            log.error("kuota cloud harian habis, job ke DLQ", extra={"error": str(exc)})
+            metrics.JOBS_FAILED.labels("cloud_quota_exhausted").inc()
+            metrics.CLOUD_QUOTA_EXHAUSTED.labels(self._s.served_kind or "-").inc()
+            await self._dead_letter(msg, job, "cloud_quota_exhausted", str(exc), attempts, delivery_count,
+                                    stream_seq, lease)
+            return
         except PermanentJobError as exc:
             log.error("job gagal permanen", extra={"error": str(exc)})
             metrics.JOBS_FAILED.labels("permanent").inc()
@@ -346,6 +357,12 @@ class JobProcessor:
                     await self._llm_sem.acquire()
             except TimeoutError as exc:
                 raise LLMQueueTimeoutError(f"menunggu slot inference > {self._s.llm_queue_timeout}s") from exc
+        try:
+            await self._reserve_quota(job)
+        except BaseException:
+            if local_sem:
+                self._llm_sem.release()
+            raise
         metrics.QUEUE_WAIT.observe(time.monotonic() - queued)
         metrics.LLM_ACTIVE.inc()
         started = time.monotonic()
@@ -364,6 +381,26 @@ class JobProcessor:
                 self._llm_sem.release()
 
     # -------------------------------------------------------------- helpers
+    async def _reserve_quota(self, job: JobRequest) -> None:
+        """Kuota cloud (13.5): dipesan setelah klaim + gate, tepat sebelum panggilan backend.
+
+        Job yang sudah dipesan hari ini (redelivery / hand-off) tidak menghitung ulang. KV tidak terbaca → job
+        ditunda tanpa menghitung percobaan (fail closed: tidak memanggil cloud tanpa kuota tercatat).
+        """
+        served = self._s.served_kind
+        table = self._s.route_table
+        route = table.get(served) if served is not None and table else None
+        if route is None or route.cloud_quota is None or self._quota is None:
+            return
+        try:
+            ok = await self._quota.reserve(served, job.job_id, route.cloud_quota.per_day)
+        except QuotaUnavailableError as exc:
+            raise LLMQueueTimeoutError(str(exc)) from exc
+        if not ok:
+            raise CloudQuotaExhaustedError(
+                f"kuota cloud {served!r} habis ({route.cloud_quota.per_day}/hari, zona {self._s.quota_tz})")
+        await self._quota.mark_consumed(served, job.job_id)
+
     def _completed_state(self, result: JobResult, attempts: int) -> JobState:
         state = JobState(status=JobStatus.COMPLETED, worker_id=self.worker_id, attempts=attempts,
                          result=result, result_stored=True)

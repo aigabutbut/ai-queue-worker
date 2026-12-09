@@ -194,7 +194,7 @@ class Harness:
 def make_harness(settings):
     def _make(*behaviours: Any, settings_obj: Settings | None = None, js: FakeJS | None = None,
               semaphore: asyncio.Semaphore | None = None, clock: Any = None,
-              slot_pool: Any = None) -> Harness:
+              slot_pool: Any = None, quota: Any = None) -> Harness:
         s = settings_obj or settings
         kv, fjs, llm = FakeKV(), js or FakeJS(), FakeLLM(*behaviours)
         alerter = TelegramAlerter(s)
@@ -202,7 +202,7 @@ def make_harness(settings):
         sink = MultiSink([FileSink(s.output_dir), NatsSink(fjs, s.nats_completed_subject, 1, stream=s.nats_stream)])
         proc = JobProcessor(s, store=store, llm=llm, sink=sink,
                             dlq=DeadLetterPublisher(fjs, s.nats_dlq_subject, 1),
-                            alerter=alerter, llm_semaphore=semaphore, slot_pool=slot_pool,
+                            alerter=alerter, llm_semaphore=semaphore, slot_pool=slot_pool, quota=quota,
                             **({"clock": clock} if clock is not None else {}))
         return Harness(proc, kv, fjs, llm, alerter, store)
 
