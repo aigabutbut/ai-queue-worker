@@ -11,6 +11,7 @@ const {
 	applyEscalation,
 	applyKind,
 	generateJobId,
+	isUnreachable,
 	kindOptions,
 	parseTexts,
 	toItem,
@@ -112,6 +113,35 @@ test('503 terus-menerus berhenti dengan GatewayError', async () => {
 	);
 	assert.ok(g.now() <= 30_000, 'submit tetap bertoleransi minimal 30 detik');
 	assert.ok(g.calls.length >= 3);
+});
+
+test('gateway restart (koneksi ditolak) ditunggu seperti 503, job_id sama', async () => {
+	const refused = () => {
+		throw Object.assign(new Error('The service refused the connection - perhaps it is offline'), {
+			cause: { code: 'ECONNREFUSED' },
+		});
+	};
+	const g = fakeGateway([{ statusCode: 202, body: queued }, refused, refused, { statusCode: 200, body: done }]);
+	const view = await waitForJob(g.request, g.sleep, { job }, { waitSeconds: 300, now: g.now });
+	assert.equal(view.status, 'completed');
+	assert.deepEqual(g.calls.map((c) => c.method), ['POST', 'GET', 'GET', 'GET']);
+	assert.deepEqual(g.sleeps, [5000, 5000]);
+});
+
+test('gateway mati terus berhenti dengan GatewayError 503; error lain tidak diulang', async () => {
+	const reset = () => {
+		throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+	};
+	const g = fakeGateway(Array(20).fill(reset));
+	await assert.rejects(
+		waitForJob(g.request, g.sleep, { job }, { waitSeconds: 0, now: g.now }),
+		(err) => err instanceof GatewayError && err.statusCode === 503,
+	);
+	const bad = fakeGateway([() => { throw new Error('Invalid URL'); }]);
+	await assert.rejects(waitForJob(bad.request, bad.sleep, { job }, { waitSeconds: 300, now: bad.now }), /Invalid URL/);
+	assert.equal(bad.calls.length, 1);
+	assert.equal(isUnreachable({ message: 'x', cause: { code: 'EAI_AGAIN' } }), true);
+	assert.equal(isUnreachable(new Error('API key ditolak')), false);
 });
 
 test('401 dan 400 tidak diulang', async () => {

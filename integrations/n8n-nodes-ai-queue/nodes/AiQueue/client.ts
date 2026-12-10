@@ -121,6 +121,20 @@ function asView(body: unknown, statusCode: number): JobView {
 	return body as JobView;
 }
 
+// Gateway sedang restart/redeploy: koneksi ditolak/putus sebelum ada respons HTTP. Pesan n8n untuk kode ini
+// sudah dimanusiakan ("The service refused the connection - perhaps it is offline"), jadi cocokkan keduanya.
+const UNREACHABLE_CODES = /^(ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)$/;
+const UNREACHABLE_TEXT = /refused the connection|perhaps (it|the server) is offline|closed unexpectedly|socket hang up|ECONNREFUSED|ECONNRESET/i;
+
+/** Error tanpa respons HTTP karena gateway tidak terjangkau (bukan salah isian/kredensial). */
+export function isUnreachable(err: unknown): boolean {
+	for (let e = err as { code?: unknown; message?: unknown; cause?: unknown } | undefined, depth = 0; e && depth < 5; depth++) {
+		if (UNREACHABLE_CODES.test(String(e.code ?? '')) || UNREACHABLE_TEXT.test(String(e.message ?? ''))) return true;
+		e = e.cause as typeof e;
+	}
+	return false;
+}
+
 /**
  * Kirim job (bila `job` diberikan) atau ikuti job yang sudah ada (`jobId`), lalu tunggu sampai selesai
  * atau `waitSeconds` habis. Mengembalikan status terakhir; pemanggil memutuskan apa arti status non-terminal.
@@ -143,15 +157,21 @@ export async function waitForJob(
 		const remaining = Math.max(0, Math.ceil((deadline - now()) / 1000));
 		const wait = Math.min(pollSeconds, remaining);
 		const timeoutMs = (wait + 30) * 1000;
-		const response = submitted
-			? await request({ method: 'GET', path: `/v1/jobs/${encodeURIComponent(jobId)}`, qs: { wait }, timeoutMs })
-			: await request({
+		// Gateway restart = sama dengan 503: ulang dengan job_id sama (idempoten), batas waktu sama.
+		const unavailable = (err: unknown): Promise<GatewayResponse> =>
+			isUnreachable(err)
+				? Promise.resolve({ statusCode: 503, body: { error: String((err as Error)?.message ?? err) }, headers: {} })
+				: Promise.reject(err);
+		const response = await (submitted
+			? request({ method: 'GET', path: `/v1/jobs/${encodeURIComponent(jobId)}`, qs: { wait }, timeoutMs })
+			: request({
 					method: 'POST',
 					path: '/v1/jobs',
 					qs: { wait },
 					body: (target as { job: Record<string, unknown> }).job,
 					timeoutMs,
-				});
+				})
+		).catch(unavailable);
 
 		switch (response.statusCode) {
 			case 200:
