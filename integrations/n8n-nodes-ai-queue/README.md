@@ -85,7 +85,9 @@ log worker atau DLQ bisa dilacak ke eksekusi n8n-nya.
 - **Wait Timeout habis.** Job tetap berjalan di antrean. Node berhenti dengan error yang menyebut `job_id`,
   dan jawabannya bisa diambil nanti dengan operasi **Get**.
 - **Gateway sementara mati** (NATS restart/redeploy, HTTP 503). Node menunggu sesuai `Retry-After` lalu
-  mengulang dengan `job_id` yang sama, sehingga tidak ada job ganda.
+  mengulang dengan `job_id` yang sama, sehingga tidak ada job ganda. Sejak 0.3.2 hal yang sama berlaku bila
+  container gateway sendiri sedang restart (koneksi ditolak/putus, mis. `ECONNREFUSED`), dengan jeda 5 detik dan
+  batas waktu yang sama (Wait Timeout, minimal 30 detik).
 - **Model reasoning** (gpt-oss, qwen3) memakai token untuk berpikir dulu. Pakai `Max Tokens` ≥ 1024.
 - **AI Agent.** Node bisa dipakai sebagai tool AI Agent n8n (`usableAsTool`).
 
