@@ -163,3 +163,29 @@ async def test_release_when_key_already_gone_is_quiet():
 async def test_renew_before_acquire_is_noop():
     kv, clock = FakeKV(), Clock()
     assert await lease(kv, clock).renew() is False and kv.data == {}
+
+
+async def test_release_after_takeover_is_quiet_and_keeps_new_holder():
+    kv, clock = FakeKV(), Clock()
+    a = lease(kv, clock, holder="a")
+    await a.acquire()
+    clock.now += 31
+    await lease(kv, clock, holder="b").acquire()
+    await a.release()  # revisi a basi → BadRequestError 10071 di NATS asli, harus diam
+    assert a.revision is None and holder(kv) == "b"
+
+
+async def test_release_propagates_other_bad_request():
+    from nats.js.errors import BadRequestError
+
+    kv, clock = FakeKV(), Clock()
+    a = lease(kv, clock)
+    await a.acquire()
+
+    async def broken_delete(key, last=None):
+        raise BadRequestError(code=400, err_code=10999, description="lain")
+
+    kv.delete = broken_delete
+    with pytest.raises(BadRequestError):
+        await a.release()
+    assert a.revision is None
