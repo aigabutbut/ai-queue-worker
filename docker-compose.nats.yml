@@ -13,6 +13,8 @@
 #                    NATS menolak start bila ada yang kosong/pendek, supaya tidak ada user berkata sandi kosong).
 #                    NATS_SUPERVISOR_PASSWORD (V4 Langkah 9) opsional: kosong → diisi acak saat start, sehingga user
 #                    `aiq-supervisor` ada tapi tidak bisa dipakai (stack lama tetap start tanpa mengubah stack.env).
+#                    NATS_ORCHESTRATOR_PASSWORD (V5 ai-orchestrator) opsional dengan aturan yang sama (user
+#                    `aiq-orchestrator`; bucket ORCH_* dibuat admin lewat scripts/ensure_orchestrator_kv.py).
 #   Urutan aman: isi kata sandi di semua klien dulu (masih mode open), baru ganti ke auth. Rollback: open lagi.
 #
 # Konfigurasi ditulis inline (`configs.content`): stack Git di Portainer CE tidak bisa bind-mount file relatif
@@ -32,6 +34,7 @@ services:
       NATS_RUNNER_PASSWORD: ${NATS_RUNNER_PASSWORD:-}
       NATS_RUNNER_GATEWAY_PASSWORD: ${NATS_RUNNER_GATEWAY_PASSWORD:-}
       NATS_SUPERVISOR_PASSWORD: ${NATS_SUPERVISOR_PASSWORD:-}
+      NATS_ORCHESTRATOR_PASSWORD: ${NATS_ORCHESTRATOR_PASSWORD:-}
     configs:
       - source: nats-start
         target: /etc/nats/start.sh
@@ -91,6 +94,15 @@ configs:
             export NATS_SUPERVISOR_PASSWORD
           elif [ "$${#sup}" -lt 16 ]; then
             echo "NATS_AUTH_MODE=auth: NATS_SUPERVISOR_PASSWORD kurang dari 16 karakter" >&2
+            exit 2
+          fi
+          # Opsional: ai-orchestrator (V5) belum dipasang → kata sandi acak, aturan sama dengan Supervisor.
+          orch="$${NATS_ORCHESTRATOR_PASSWORD:-}"
+          if [ -z "$$orch" ]; then
+            NATS_ORCHESTRATOR_PASSWORD="$$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+            export NATS_ORCHESTRATOR_PASSWORD
+          elif [ "$${#orch}" -lt 16 ]; then
+            echo "NATS_AUTH_MODE=auth: NATS_ORCHESTRATOR_PASSWORD kurang dari 16 karakter" >&2
             exit 2
           fi ;;
         *) echo "NATS_AUTH_MODE harus open atau auth, bukan '$$mode'" >&2; exit 2 ;;
@@ -223,6 +235,24 @@ configs:
                   "$$KV.AI_BACKENDS.>"
                 ]
                 deny: $$JS_DENY
+              }
+              subscribe: { allow: ["_INBOX.>"] }
+            } }
+
+          # ai-orchestrator (V5, CONTRACTS §7): hanya KV miliknya (ORCH_RUNS, lease ORCH_LEADER); bucket dibuat
+          # admin. Tidak publish/subscribe subject pelaksana (bicara ke pelaksana lewat gateway HTTP).
+          { user: "aiq-orchestrator", password: $$NATS_ORCHESTRATOR_PASSWORD, permissions: {
+              publish: {
+                allow: [
+                  "$$JS.API.STREAM.INFO.KV_ORCH_RUNS", "$$JS.API.STREAM.INFO.KV_ORCH_LEADER",
+                  "$$JS.API.DIRECT.GET.KV_ORCH_RUNS.>", "$$JS.API.DIRECT.GET.KV_ORCH_LEADER.>",
+                  "$$JS.API.STREAM.MSG.GET.KV_ORCH_RUNS", "$$JS.API.STREAM.MSG.GET.KV_ORCH_LEADER",
+                  # Daftar key (pemindai) = ordered consumer ephemeral + flow control.
+                  "$$JS.API.CONSUMER.*.KV_ORCH_RUNS", "$$JS.API.CONSUMER.*.KV_ORCH_RUNS.>", "$$JS.FC.>",
+                  "$$KV.ORCH_RUNS.>", "$$KV.ORCH_LEADER.>"
+                ]
+                deny: ["jobs.>", "ai.>", "$$KV.AI_JOB_STATE.>", "$$KV.AGENT_JOB_STATE.>",
+                       "$$JS.API.STREAM.DELETE.>", "$$JS.API.STREAM.PURGE.>"]
               }
               subscribe: { allow: ["_INBOX.>"] }
             } }

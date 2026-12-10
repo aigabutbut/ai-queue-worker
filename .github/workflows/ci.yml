@@ -180,6 +180,7 @@ jobs:
           test "$(IMAGE_TAG=ci NATS_SUPERVISOR_PASSWORD=s docker compose -f deploy/portainer-supervisor.yml config --format json | login supervisor)" \
             = "supervisor=aiq-supervisor:s"
           test "$(both | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["nats"]["environment"]["NATS_SUPERVISOR_PASSWORD"] or "-")')" = "-"
+          test "$(both | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["nats"]["environment"]["NATS_ORCHESTRATOR_PASSWORD"] or "-")')" = "-"
 
   n8n-node:
     name: n8n community node
