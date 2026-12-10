@@ -460,6 +460,7 @@ pada mode `auth` NATS menolak start bila salah satunya kosong atau kurang dari 1
 | `aiq-gateway` | `NATS_GATEWAY_PASSWORD` | gateway HTTP | `jobs.ai.>` (job masuk), baca info/pesan `AI_JOBS`, KV `AI_JOB_STATE`, baca KV `AI_CLOUD_QUOTA` | `jobs.ai.completed`, `jobs.ai.dlq`, tulis KV kuota, hapus/purge |
 | `agent-runner` | `NATS_RUNNER_PASSWORD` | agent-runner (VM sandbox) | `jobs.agent.completed`, `jobs.agent.dlq`, `AGENT_JOBS`, KV `AGENT_JOB_STATE`, dengar `ai.control.cancel` | `jobs.ai.>`, KV milik worker, hapus/purge |
 | `aiq-supervisor` | `NATS_SUPERVISOR_PASSWORD` (opsional) | Supervisor (V4 Langkah 9) | baca registry/consumer/DLQ/slot/kuota/stream; tulis KV `AI_SUPERVISOR`, `AI_BACKENDS`; replay DLQ ke subject rute | publish DLQ/hasil, KV milik worker, sinyal cancel |
+| `aiq-orchestrator` | `NATS_ORCHESTRATOR_PASSWORD` (opsional) | ai-orchestrator (V5, repo terpisah) | KV `ORCH_RUNS` / `ORCH_LEADER` saja (bucket dibuat admin: `scripts/ensure_orchestrator_kv.py`) | subject `jobs.>` / `ai.>`, KV pelaksana, membuat/hapus/purge stream |
 | `agent-gateway` | `NATS_RUNNER_GATEWAY_PASSWORD` | gateway agent-runner | `jobs.agent.run`, baca `AGENT_JOBS` & KV `AGENT_JOB_STATE`, sinyal `ai.control.cancel` | hasil/DLQ, `jobs.ai.>` |
 
 Klien membaca `NATS_USER` + `NATS_PASSWORD` (atau `NATS_TOKEN`); user + password hanya dikirim bila password

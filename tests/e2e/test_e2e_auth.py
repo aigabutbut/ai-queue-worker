@@ -50,6 +50,7 @@ CREDS = {
     "runner": ("agent-runner", NATS_PASSWORDS["NATS_RUNNER_PASSWORD"]),
     "runner_gw": ("agent-gateway", NATS_PASSWORDS["NATS_RUNNER_GATEWAY_PASSWORD"]),
     "supervisor": ("aiq-supervisor", NATS_PASSWORDS["NATS_SUPERVISOR_PASSWORD"]),
+    "orchestrator": ("aiq-orchestrator", NATS_PASSWORDS["NATS_ORCHESTRATOR_PASSWORD"]),
 }
 SUPERVISOR_KEY = "supervisor-e2e"
 
@@ -393,6 +394,9 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         ("supervisor", "jobs.ai.dlq"), ("supervisor", "jobs.ai.completed"), ("supervisor", "$KV.AI_JOB_STATE.x"),
         ("supervisor", "$KV.AI_WORKERS.x"),
         ("supervisor", "ai.control.cancel"),
+        ("orchestrator", "jobs.ai.kind.general"), ("orchestrator", "jobs.agent.run"),
+        ("orchestrator", "$KV.AI_JOB_STATE.x"), ("orchestrator", "$KV.AGENT_JOB_STATE.x"),
+        ("orchestrator", "ai.control.cancel"),
     ]
     for role, subject in cases:
         errors: list[str] = []
@@ -402,6 +406,44 @@ async def test_forbidden_publishes_are_rejected(stack: AuthStack, services) -> N
         assert await wait_for(lambda errs=errors: any("permissions violation" in e.lower() for e in errs), 3), \
             (role, subject, errors)
         await nc.close()
+
+
+async def test_orchestrator_uses_only_its_own_kv(stack: AuthStack, services) -> None:
+    """V5 ai-orchestrator (CONTRACTS §7): bucket ORCH_* dibuat admin lewat skrip; user-nya hanya pakai KV itu."""
+    nc = await connect(stack, "orchestrator", [])
+    with pytest.raises(Exception):  # noqa: B017 — tidak boleh membuat bucket sendiri
+        await nc.jetstream(timeout=2).create_key_value(bucket="ORCH_RUNS", history=1)
+    await nc.close()
+
+    cmd = [sys.executable, str(SCRIPTS / "ensure_orchestrator_kv.py"), "--url", stack.nats_url]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NATS_")}
+    for expect in ("DIBUAT", "sudah ada"):  # idempoten
+        proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=60,
+                                       env={**env, **login("admin")})
+        assert proc.returncode == 0 and proc.stdout.count(expect) == 2, (proc.stdout, proc.stderr)
+    admin = await connect(stack, "admin")
+    assert (await admin.jetstream().stream_info("KV_ORCH_LEADER")).config.max_age == 45
+    await admin.close()
+
+    before = len(stack.violations())
+    errors: list[str] = []
+    nc = await connect(stack, "orchestrator", errors)
+    js = nc.jetstream(timeout=5)
+    runs, leader = await js.key_value("ORCH_RUNS"), await js.key_value("ORCH_LEADER")
+    rev = await runs.create("run-1", b"{}")  # pola RunStore: create / CAS update / get / keys / delete
+    rev = await runs.update("run-1", b'{"v":2}', last=rev)
+    assert (await runs.get("run-1")).value == b'{"v":2}'
+    assert await runs.keys() == ["run-1"]
+    await runs.delete("run-1", last=rev)
+    lrev = await leader.create("leader", b"orch-1")  # pola KvLease
+    await leader.update("leader", b"orch-1", last=lrev)
+    await nc.flush()
+    for bucket in ("AI_JOB_STATE", "AGENT_JOB_STATE"):  # bucket pelaksana tidak bisa dibuka
+        with pytest.raises(Exception):  # noqa: B017
+            await nc.jetstream(timeout=2).key_value(bucket)
+    await nc.close()
+    assert not [e for e in errors if "orch_" in e.lower()], errors
+    assert [v for v in stack.violations()[before:] if "ORCH_" in v] == [], "\n".join(stack.violations()[before:])
 
 
 async def test_destructive_jetstream_ops_are_admin_only(stack: AuthStack, services) -> None:
