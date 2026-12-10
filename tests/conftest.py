@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
+from nats.js.errors import BadRequestError, KeyNotFoundError, KeyWrongLastSequenceError
 
 from ai_common.events import EventPublisher
 from ai_worker.alerter import TelegramAlerter
@@ -115,7 +115,8 @@ class FakeKV:
     async def delete(self, key: str, last: int | None = None) -> bool:
         cur = self.data.get(key)
         if cur is None or (last is not None and cur.revision != last):
-            raise KeyWrongLastSequenceError(description="wrong last sequence")
+            # seperti nats-server + nats-py asli: delete(last=) basi = BadRequestError 10071
+            raise BadRequestError(code=400, err_code=10071, description="wrong last sequence")
         del self.data[key]  # disederhanakan: tombstone = key tidak ada
         return True
 

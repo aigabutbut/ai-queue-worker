@@ -25,7 +25,11 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Literal, Protocol
 
-from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
+from nats.js.errors import BadRequestError, KeyNotFoundError, KeyWrongLastSequenceError
+
+# nats-py menerjemahkan revisi basi ke KeyWrongLastSequenceError hanya di create/update; `delete(last=)` basi
+# (termasuk key sudah hilang) sampai sebagai BadRequestError err_code 10071 (terbukti e2e nats-server 2.12.7).
+WRONG_LAST_SEQUENCE = 10071
 
 
 class LeaseKV(Protocol):
@@ -112,5 +116,8 @@ class KvLease:
             await self._kv.delete(self.key, last=self.revision)
         except (KeyWrongLastSequenceError, KeyNotFoundError):
             pass
+        except BadRequestError as exc:
+            if exc.err_code != WRONG_LAST_SEQUENCE:
+                raise
         finally:
             self.revision = None
