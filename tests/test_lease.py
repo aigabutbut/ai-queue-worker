@@ -189,3 +189,93 @@ async def test_release_propagates_other_bad_request():
     with pytest.raises(BadRequestError):
         await a.release()
     assert a.revision is None
+
+
+class TimeoutAfterWriteKV(FakeKV):
+    """Update ke-n ditulis server tapi klien menerima TimeoutError (balasan NATS hilang)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lose_reply = 0  # berapa update berikutnya yang balasannya hilang
+
+    async def update(self, key, value, last=None):
+        rev = await super().update(key, value, last)
+        if self.lose_reply:
+            self.lose_reply -= 1
+            raise TimeoutError("nats: timeout")
+        return rev
+
+
+async def test_renew_after_timeout_that_landed_adopts_own_write():
+    # Kejadian 2026-12-15: update renew sampai di server, balasan timeout -> revisi lokal basi. Dulu renew
+    # berikutnya menandai lost dan worker berhenti heartbeat selamanya.
+    kv, clock = TimeoutAfterWriteKV(), Clock()
+    a = lease(kv, clock)
+    await a.acquire()
+    kv.lose_reply = 1
+    clock.now += 10
+    with pytest.raises(TimeoutError):
+        await a.renew()
+    clock.now += 10
+    assert await a.renew() is True and not a.lost
+    assert a.revision == kv.data["k"].revision
+    assert json.loads(kv.data["k"].value)["lease_until"] == clock.now + 30
+
+
+async def test_renew_after_several_timeouts_adopts_latest_own_write():
+    kv, clock = TimeoutAfterWriteKV(), Clock()
+    a = lease(kv, clock)
+    await a.acquire()
+    kv.lose_reply = 1
+    clock.now += 10
+    with pytest.raises(TimeoutError):
+        await a.renew()  # tertulis
+    clock.now += 10
+    with pytest.raises(TimeoutError):  # revisi basi -> adopsi -> ulang; balasan ulangan juga hilang
+        kv.lose_reply = 1
+        await a.renew()
+    clock.now += 10
+    assert await a.renew() is True and not a.lost
+
+
+async def test_renew_after_timeout_that_never_landed_keeps_lease():
+    # Timeout sebelum sampai server: revisi lokal masih benar, renew berikutnya biasa saja.
+    kv, clock = FakeKV(), Clock()
+    a = lease(kv, clock)
+    await a.acquire()
+    real_update = kv.update
+
+    async def drop(*_a, **_k):
+        raise TimeoutError("nats: timeout")
+
+    kv.update = drop
+    with pytest.raises(TimeoutError):
+        await a.renew()
+    kv.update = real_update
+    assert await a.renew() is True and not a.lost
+
+
+async def test_renew_after_timeout_then_real_takeover_still_lost():
+    # Ada tulisan kita yang belum pasti, tapi catatan sekarang milik instance lain -> tetap lost, tidak ditimpa.
+    kv, clock = TimeoutAfterWriteKV(), Clock()
+    a = lease(kv, clock, holder="a")
+    await a.acquire()
+    kv.lose_reply = 1
+    clock.now += 10
+    with pytest.raises(TimeoutError):
+        await a.renew()
+    clock.now += 41
+    await lease(kv, clock, holder="b").acquire()
+    assert await a.renew() is False and a.lost
+    assert holder(kv) == "b"
+
+
+async def test_renew_after_timeout_when_key_deleted_is_lost():
+    kv, clock = TimeoutAfterWriteKV(), Clock()
+    a = lease(kv, clock)
+    await a.acquire()
+    kv.lose_reply = 1
+    with pytest.raises(TimeoutError):
+        await a.renew()
+    del kv.data["k"]
+    assert await a.renew() is False and a.lost

@@ -30,6 +30,9 @@ from nats.js.errors import BadRequestError, KeyNotFoundError, KeyWrongLastSequen
 # nats-py menerjemahkan revisi basi ke KeyWrongLastSequenceError hanya di create/update; `delete(last=)` basi
 # (termasuk key sudah hilang) sampai sebagai BadRequestError err_code 10071 (terbukti e2e nats-server 2.12.7).
 WRONG_LAST_SEQUENCE = 10071
+# Tulisan renew yang hasilnya tidak pasti (timeout) yang diingat untuk dikenali kembali; tiap nilai unik karena
+# memuat batas waktu lease, jadi cocok persis = pasti tulisan kita.
+MAX_UNCONFIRMED = 8
 
 
 class LeaseKV(Protocol):
@@ -61,6 +64,7 @@ class KvLease:
         self._sleep = sleep
         self.revision: int | None = None
         self.lost = False  # True = diambil alih pihak lain; tidak pernah menulis lagi
+        self._unconfirmed: list[bytes] = []  # nilai renew yang gagal dikonfirmasi (lihat renew)
 
     def _value(self) -> bytes:
         return self._make_value(self._clock() + self._ttl)
@@ -97,15 +101,42 @@ class KvLease:
         return "taken_over"
 
     async def renew(self) -> bool:
-        """Perpanjang lease. False bila belum diklaim, sudah dilepas, atau diambil alih (`lost` jadi True)."""
+        """Perpanjang lease. False bila belum diklaim, sudah dilepas, atau diambil alih (`lost` jadi True).
+
+        Update yang gagal di sisi klien (timeout/putus) bisa saja sudah ditulis server: revisi lokal lalu basi dan
+        update berikutnya ditolak. Sebelum menyatakan `lost`, catatan dibaca ulang; bila isinya persis salah satu
+        tulisan kita yang hasilnya belum pasti, revisinya diadopsi dan renew diulang sekali (kejadian 2026-12-15:
+        worker cloud berhenti heartbeat setelah satu TimeoutError)."""
         if self.lost or self.revision is None:
             return False
-        try:
-            self.revision = await self._kv.update(self.key, self._value(), last=self.revision)
-            return True
-        except KeyWrongLastSequenceError:
-            self.lost = True
+        for attempt in range(2):
+            value = self._value()
+            try:
+                self.revision = await self._kv.update(self.key, value, last=self.revision)
+                self._unconfirmed.clear()
+                return True
+            except KeyWrongLastSequenceError:
+                if attempt or not await self._adopt_own_write():
+                    break
+            except BaseException:
+                self._unconfirmed = [*self._unconfirmed, value][-MAX_UNCONFIRMED:]
+                raise
+        self.lost = True
+        return False
+
+    async def _adopt_own_write(self) -> bool:
+        """True bila catatan sekarang = tulisan kita yang tadi gagal dikonfirmasi (revisi diambil darinya)."""
+        if not self._unconfirmed:
             return False
+        try:
+            entry = await self._kv.get(self.key)
+        except KeyNotFoundError:
+            return False
+        if entry.value not in self._unconfirmed:
+            return False
+        self.revision = entry.revision
+        self._unconfirmed.clear()
+        return True
 
     async def release(self) -> None:
         """Hapus catatan milik sendiri saja (`last=rev`). Sudah diambil alih / sudah hilang = diam. Error lain
