@@ -19,6 +19,8 @@ JOBS_PROCESSED = Counter(
     ["status"],  # completed | duplicate | dead_lettered | retried
 )
 JOBS_FAILED = Counter("ai_worker_jobs_failed_total", "Kegagalan job per alasan", ["reason"])
+LLM_CONTINUATIONS = Counter("ai_worker_llm_continuations_total",
+                            "Permintaan lanjutan untuk jawaban terpotong (finish_reason=length)", ["outcome"])
 LLM_LATENCY = Histogram(
     "ai_worker_llm_latency_seconds",
     "Durasi panggilan llama.cpp (termasuk retry)",

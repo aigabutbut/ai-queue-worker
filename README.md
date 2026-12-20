@@ -227,6 +227,8 @@ dengan lease job: NTP aktif, `SLOT_LEASE_SECONDS` ≥ 10 × selisih jam antar ho
 | `LLM_HEALTH_PATH` | `/health` | path health backend (gate dibuka hanya oleh 200) |
 | `LLM_503_IS_LOADING` | `true` | 503 = backend memuat model (ditunda, tidak dihitung); `false` untuk proxy cloud |
 | `LLM_STREAM` | `false` | `true`: chat dipanggil dengan stream (SSE) dan digabung di worker; wajib untuk 9router |
+| `LLM_CONTINUE_MAX` | `0` | Jawaban terpotong (`finish_reason=length`, isi tidak kosong) dilanjutkan maks N kali (0–8) lalu digabung jadi satu output; 0 = mati. Lanjutan gagal (mis. konteks penuh) → kembalikan bagian yang sudah ada. Total waktu tetap dibatasi `JOB_TIMEOUT` |
+| `LLM_CONTINUE_MODE` | `prefill` | `prefill`: jawaban parsial dikirim sebagai pesan assistant terakhir (llama.cpp meneruskan dari kata terakhir); `user`: + pesan user "lanjutkan" (proxy cloud tanpa prefill) |
 | `LLM_CANCEL_VERIFIED` | `false` | `true` = backend terbukti berhenti generate saat klien memutus koneksi; wajib bila rute worker punya `escalate.on` berisi `timeout` |
 | `SLOT_LEASE_SECONDS` | max(30, 3 × `NATS_ACK_WAIT`/4) | harus ≥ 2 × interval heartbeat |
 | `SLOT_POLL_INTERVAL` | `1` | jeda (+ jitter 0–50%) saat semua slot penuh |
