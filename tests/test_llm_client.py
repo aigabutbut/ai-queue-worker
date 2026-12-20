@@ -235,7 +235,8 @@ async def test_continue_off_by_default_keeps_truncated():
 
 async def test_continue_prefill_joins_parts():
     parts = [_len_body('{"a": 1, '), _len_body('"b": 2'), _len_body("}", finish="stop", tokens=1)]
-    llm, seen = client_with(lambda r, n: httpx.Response(200, json=parts[n - 1]), llm_continue_max=3)
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=parts[n - 1]), llm_continue_max=3,
+                            llm_continue_mode="prefill")
     resp = await llm.chat(a_job())
     assert resp.content == '{"a": 1, "b": 2}' and resp.finish_reason == "stop"
     assert resp.usage == {"completion_tokens": 21}
@@ -245,8 +246,7 @@ async def test_continue_prefill_joins_parts():
 
 
 async def test_continue_user_mode_and_max_rounds():
-    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_len_body(f"p{n} ")),
-                            llm_continue_max=2, llm_continue_mode="user")
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_len_body(f"p{n} ")), llm_continue_max=2)
     resp = await llm.chat(a_job())
     assert resp.content == "p1 p2 p3 " and resp.finish_reason == "length" and len(seen) == 3
     msgs = json.loads(seen[1].content)["messages"]
