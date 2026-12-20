@@ -11,8 +11,9 @@ from typing import Any
 
 import httpx
 
+from . import metrics
 from .config import Settings
-from .errors import LengthExhaustedError, PermanentJobError, TransientLLMError
+from .errors import LengthExhaustedError, PermanentJobError, TransientLLMError, WorkerError
 from .log import log_context
 from .models import JobRequest
 from .retry import retry_async
@@ -42,6 +43,23 @@ class EmbeddingResponse:
     @property
     def dim(self) -> int:
         return len(self.vectors[0]) if self.vectors else 0
+
+
+CONTINUE_PROMPT = ("Jawabanmu terpotong. Lanjutkan PERSIS dari karakter terakhir, tanpa mengulang, tanpa pembuka atau "
+                   "komentar; kalau berhenti di tengah kata/JSON, teruskan dari situ.")
+
+
+def _sum_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Jumlahkan hitungan token (angka) dari beberapa permintaan; field lain diambil dari permintaan pertama."""
+    if not a or not b:
+        return a or b
+    out = dict(a)
+    for k, v in b.items():
+        if isinstance(v, int) and isinstance(a.get(k, 0), int):
+            out[k] = a.get(k, 0) + v
+        else:
+            out.setdefault(k, v)
+    return out
 
 
 def _retry_after(resp: httpx.Response) -> float | None:
@@ -226,14 +244,38 @@ class LlamaClient:
         payload = self.build_payload(job)
         body, last_attempt = await self._with_retry(lambda: self._call_once(payload))
         choice = body["choices"][0]
+        content, finish, usage = choice["message"]["content"], choice.get("finish_reason"), body.get("usage")
+        rounds = 0
+        while finish == "length" and rounds < self._s.llm_continue_max:
+            rounds += 1
+            cont = {**payload, "messages": payload["messages"] + self._continue_messages(content)}
+            try:
+                more, _ = await self._with_retry(lambda p=cont: self._call_once(p))
+            except WorkerError as exc:  # konteks penuh / kosong / backend gagal: kembalikan yang sudah ada
+                metrics.LLM_CONTINUATIONS.labels("failed").inc()
+                log.warning("lanjutan jawaban terpotong gagal", extra={"round": rounds, "error": str(exc)})
+                break
+            metrics.LLM_CONTINUATIONS.labels("ok").inc()
+            c = more["choices"][0]
+            content += c["message"]["content"]
+            finish = c.get("finish_reason")
+            usage = _sum_usage(usage, more.get("usage"))
+        if rounds:
+            log.info("jawaban terpotong dilanjutkan", extra={"rounds": rounds, "finish_reason": finish})
         return LLMResponse(
-            content=choice["message"]["content"],
+            content=content,
             model=body.get("model"),
-            finish_reason=choice.get("finish_reason"),
-            usage=body.get("usage"),
+            finish_reason=finish,
+            usage=usage,
             attempts=last_attempt,
             raw=body,
         )
+
+    def _continue_messages(self, partial: str) -> list[dict[str, str]]:
+        msgs = [{"role": "assistant", "content": partial}]
+        if self._s.llm_continue_mode == "user":
+            msgs.append({"role": "user", "content": CONTINUE_PROMPT})
+        return msgs
 
     async def _embed_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         resp = await self._post("/v1/embeddings", payload)

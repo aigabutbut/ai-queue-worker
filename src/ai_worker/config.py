@@ -122,6 +122,11 @@ class Settings(BaseSettings):
     # non-stream membuat combo mencoba semua tingkat (semua ditagih) dan badan JSON berekor `data: [DONE]`.
     # Bonus: koneksi putus (timeout/cancel) langsung menghentikan generate di backend. Embedding tidak terpengaruh.
     llm_stream: bool = False
+    # Jawaban terpotong (finish_reason=length, isi tidak kosong) dilanjutkan maks N kali lalu digabung, bukan
+    # dikembalikan setengah jadi. 0 = mati (perilaku lama). prefill: jawaban parsial dikirim sebagai pesan assistant
+    # terakhir (llama.cpp meneruskan dari kata terakhir); user: + pesan user "lanjutkan" (proxy cloud tanpa prefill).
+    llm_continue_max: int = Field(default=0, ge=0, le=8)
+    llm_continue_mode: Literal["prefill", "user"] = "prefill"
     # Jenis backend worker ini. Harus sama dengan `provider` rute WORKER_ROUTE (gagal start bila beda), sehingga
     # worker ke proxy cloud tidak bisa melayani rute lokal (atau sebaliknya) karena salah konfigurasi.
     llm_provider: Literal["local", "cloud"] = "local"

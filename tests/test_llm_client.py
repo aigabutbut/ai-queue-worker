@@ -220,3 +220,42 @@ async def test_stream_read_timeout_mid_stream_is_transient():
                          llm_max_retries=0)
     with pytest.raises(TransientLLMError, match="timeout"):
         await llm.chat(a_job())
+
+
+def _len_body(content, finish="length", tokens=10):
+    return {"model": "qwen", "choices": [{"message": {"role": "assistant", "content": content},
+                                          "finish_reason": finish}], "usage": {"completion_tokens": tokens}}
+
+
+async def test_continue_off_by_default_keeps_truncated():
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_len_body("setengah")))
+    resp = await llm.chat(a_job())
+    assert resp.content == "setengah" and resp.finish_reason == "length" and len(seen) == 1
+
+
+async def test_continue_prefill_joins_parts():
+    parts = [_len_body('{"a": 1, '), _len_body('"b": 2'), _len_body("}", finish="stop", tokens=1)]
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=parts[n - 1]), llm_continue_max=3)
+    resp = await llm.chat(a_job())
+    assert resp.content == '{"a": 1, "b": 2}' and resp.finish_reason == "stop"
+    assert resp.usage == {"completion_tokens": 21}
+    last = json.loads(seen[2].content)["messages"]
+    assert last[-1] == {"role": "assistant", "content": '{"a": 1, "b": 2'}  # prefill: jawaban parsial terakhir
+    assert last[0] == {"role": "user", "content": "hai"}
+
+
+async def test_continue_user_mode_and_max_rounds():
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=_len_body(f"p{n} ")),
+                            llm_continue_max=2, llm_continue_mode="user")
+    resp = await llm.chat(a_job())
+    assert resp.content == "p1 p2 p3 " and resp.finish_reason == "length" and len(seen) == 3
+    msgs = json.loads(seen[1].content)["messages"]
+    assert msgs[-2] == {"role": "assistant", "content": "p1 "} and msgs[-1]["role"] == "user"
+
+
+async def test_continue_failure_returns_partial():
+    def handler(r, n):
+        return httpx.Response(200, json=_len_body("awal")) if n == 1 else httpx.Response(400, text="context full")
+    llm, seen = client_with(handler, llm_continue_max=3)
+    resp = await llm.chat(a_job())
+    assert resp.content == "awal" and resp.finish_reason == "length" and len(seen) == 2
