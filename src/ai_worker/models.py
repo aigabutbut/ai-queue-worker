@@ -60,6 +60,8 @@ class GenerationParams(BaseModel):
     seed: int | None = None
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    # Tingkat berpikir gaya OpenAI, diteruskan apa adanya; none = tanpa berpikir. Token berpikir memakai max_tokens.
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
 
     @field_validator("max_tokens")
     @classmethod

@@ -52,7 +52,7 @@ Producer/agents ──► NATS JetStream (AI_JOBS, durable pull consumer)
 - `job_id`: `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$` (dipakai sebagai key KV & nama file).
 - Isi tepat salah satu dari `prompt` / `messages`.
 - `params` yang diizinkan: `temperature, top_p, top_k, max_tokens, stop, seed, presence_penalty,
-  frequency_penalty`; field lain ditolak. `max_tokens` ≤ `LLM_MAX_TOKENS_CAP`.
+  frequency_penalty, reasoning_effort` (`none`…`max`, diteruskan apa adanya); field lain ditolak. `max_tokens` ≤ `LLM_MAX_TOKENS_CAP`.
 - Ukuran payload ≤ `MAX_PAYLOAD_BYTES`.
 - **Schema 2 (V3)** menambah `kind` (nama rute, lihat [Rute & jenis job](#rute--jenis-job)), `task`
   (`chat` | `embedding`, kosong = chat), dan `input` (daftar teks, maks. 256, hanya untuk `embedding`). Field ini
