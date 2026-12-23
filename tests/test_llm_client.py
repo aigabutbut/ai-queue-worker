@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from ai_worker.errors import InvalidJobError, PermanentJobError, TransientLLMError
-from ai_worker.llm_client import LlamaClient
+from ai_worker.llm_client import LlamaClient, Progress
 from ai_worker.models import parse_job
 from conftest import make_settings
 
@@ -269,3 +269,61 @@ async def test_continue_failure_returns_partial():
     llm, seen = client_with(handler, llm_continue_max=3)
     resp = await llm.chat(a_job())
     assert resp.content == "awal" and resp.finish_reason == "length" and len(seen) == 2
+
+
+OLD = "Baris pertama sudah selesai ditulis.\nBaris kedua juga selesai.\n"
+
+
+async def test_broken_stream_is_resumed_from_last_whole_line():
+    def handler(r, n):
+        return httpx.Response(200, content=sse(chunk(OLD), chunk("Baris ke")) if n == 1 else
+                              sse(chunk("Baris ketiga."), chunk(finish="stop"), "data: [DONE]"))
+    llm, seen = client_with(handler, llm_stream=True, llm_max_retries=1)
+    assert (await llm.chat(a_job())).content == OLD + "Baris ketiga."
+    msgs = json.loads(seen[1].content)["messages"]
+    assert msgs[1] == {"role": "assistant", "content": OLD} and "Baris kedua juga selesai." in msgs[2]["content"]
+
+
+async def test_progress_survives_failure_and_is_resumed_by_next_call():
+    llm, _ = client_with(lambda r, n: httpx.Response(200, stream=_TimeoutMidStream()), llm_stream=True,
+                         llm_max_retries=0)
+    progress = Progress(OLD)
+    with pytest.raises(TransientLLMError):
+        await llm.chat(a_job(), progress)
+    assert progress.text == OLD + "awal"
+    llm2, _ = client_with(lambda r, n: httpx.Response(200, json=_len_body("akhir", "stop")))
+    assert (await llm2.chat(a_job(), progress)).content == OLD + "akhir"
+
+
+async def test_model_that_rewrites_from_the_top_replaces_old_text():
+    whole = OLD + "Baris ketiga."
+    llm, _ = client_with(lambda r, n: httpx.Response(200, json=_len_body(whole, "stop")))
+    assert (await llm.chat(a_job(), Progress(OLD))).content == whole
+    assert Progress(OLD, OLD[:20]).text == OLD  # terputus lagi sebelum menyusul teks lama
+    assert Progress(OLD, whole).text == whole
+
+
+@pytest.mark.parametrize("bad", [httpx.Response(400, text="context full"),
+                                 httpx.Response(200, json=_len_body("", "stop"))])
+async def test_unresumable_text_restarts_from_scratch(bad):
+    llm, seen = client_with(lambda r, n: bad if n == 1 else httpx.Response(200, json=_len_body("utuh", "stop")))
+    assert (await llm.chat(a_job(), Progress(OLD))).content == "utuh"
+    assert json.loads(seen[1].content)["messages"] == [{"role": "user", "content": "hai"}]
+
+
+async def test_failed_restart_and_rejected_model_keep_old_text():
+    for code, calls in ((400, 2), (403, 1)):  # 403 = model ditolak: jangan buang teks, jangan coba dari awal
+        llm, seen = client_with(lambda r, n, c=code: httpx.Response(c, text="x"))
+        progress = Progress(OLD)
+        with pytest.raises(PermanentJobError):
+            await llm.chat(a_job(), progress)
+        assert progress.text == OLD and len(seen) == calls
+
+
+def test_reopened_code_fence_is_dropped_only_while_fence_is_open():
+    for old, new, want in (("```json\n[\n", "```json\n1]\n```", "```json\n[\n1]\n```"),
+                           ("```json\n[]\n", "```\nselesai", "```json\n[]\n```\nselesai"),
+                           ("Contoh:\n", "```json\n[]\n```", "Contoh:\n```json\n[]\n```")):
+        progress = Progress(old)
+        progress.finish(new)
+        assert progress.text == want

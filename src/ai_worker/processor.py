@@ -43,7 +43,7 @@ from .errors import (
 )
 from .gate import LLMGate
 from .heartbeat import Heartbeat
-from .llm_client import EmbeddingResponse, LLMResponse
+from .llm_client import EmbeddingResponse, LLMResponse, Progress
 from .log import bind, unbind
 from .models import (
     JOB_ID_PATTERN,
@@ -66,10 +66,12 @@ from .state import JobStateStore
 log = logging.getLogger(__name__)
 
 CANCEL_CLEANUP_TIMEOUT = 5.0
+# Muat di KV (nilai maks. 1 MB) dan di payload job berikutnya (256 KB) walau isinya karakter multi-byte.
+PARTIAL_MAX_CHARS = 40_000
 
 
 class ChatBackend(Protocol):
-    async def chat(self, job: JobRequest) -> LLMResponse: ...
+    async def chat(self, job: JobRequest, progress: Progress | None = None) -> LLMResponse: ...
     async def embeddings(self, job: JobRequest) -> EmbeddingResponse: ...
 
 
@@ -95,6 +97,11 @@ class JobLease:
     fenced: bool = False  # True = revisi sudah berubah oleh pihak lain; jangan tulis apa pun lagi
     cancel_reason: str | None = None  # diisi saat KV menunjukkan `cancel_requested` untuk klaim ini (8b)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    progress: Progress = field(default_factory=Progress)  # jawaban yang sudah tertulis di percobaan ini
+
+    def with_partial(self, state: JobState) -> JobState:
+        """Simpan jawaban setengah jadi bersama status. Lebih dari batas: ekornya dibuang, model menulisnya lagi."""
+        return state.model_copy(update={"partial": self.progress.text[:PARTIAL_MAX_CHARS] or None})
 
 
 def _delivery_info(msg: JsMsg) -> tuple[int, int | None]:
@@ -301,6 +308,7 @@ class JobProcessor:
             attempts=attempts,
             timeouts=timeouts,
             lease_until=self._clock() + self._s.lease_seconds,
+            partial=(state.partial if state else None) or job.resume_text,
         )
         try:
             revision = await self._store.claim(job.job_id, claim, revision)
@@ -308,7 +316,7 @@ class JobProcessor:
             log.info("klaim job kalah (CAS), ditunda")
             await msg.nak(delay=self._s.nak_delay(1))
             return
-        lease = JobLease(job.job_id, claim, revision)
+        lease = JobLease(job.job_id, claim, revision, progress=Progress(claim.partial or ""))
         ctx.update(lease=lease, attempts=attempts, timeouts=timeouts)
         bind(attempt=attempts)
         log.info("job diklaim, mulai diproses")
@@ -423,7 +431,7 @@ class JobProcessor:
                                 escalated_from=job.escalated_from)
         log.info("job selesai", extra={"duration_ms": result.duration_ms, "llm_attempts": result.llm_attempts})
 
-    async def _run_inference(self, job: JobRequest, *, local_sem: bool = True,
+    async def _run_inference(self, job: JobRequest, progress: Progress, *, local_sem: bool = True,
                              escalate_after: float | None = None) -> LLMResponse | EmbeddingResponse:
         """`local_sem=False` (mode slot pool): slot backend sudah dipegang, jangan antre semaphore lokal."""
         queued = time.monotonic()
@@ -452,7 +460,7 @@ class JobProcessor:
                 async with asyncio.timeout(limit):
                     if job.is_embedding:
                         return await self._llm.embeddings(job)
-                    return await self._llm.chat(job)
+                    return await self._llm.chat(job, progress)
             except TimeoutError as exc:
                 if escalate_after is not None:
                     raise EscalationDueError(f"inference lokal melebihi escalate.after_s {escalate_after}s",
@@ -492,7 +500,7 @@ class JobProcessor:
         esc_timeout = self._escalation(job, "timeout")
         after = self._route_escalate_after() if esc_timeout else None
         try:
-            return await self._run_inference(job, local_sem=local_sem, escalate_after=after)
+            return await self._run_inference(job, lease.progress, local_sem=local_sem, escalate_after=after)
         except EscalationDueError as exc:
             reason = "timeout"
             fallback: Exception = JobTimeoutError(f"{exc} (eskalasi tidak dijalankan)")
@@ -545,7 +553,7 @@ class JobProcessor:
                 await msg.nak(delay=None)
                 return True
             try:
-                lease.revision = await self._store.update(job.job_id, queued, lease.revision)
+                lease.revision = await self._store.update(job.job_id, lease.with_partial(queued), lease.revision)
             except ClaimConflictError:
                 if await self._detect_cancel(lease):
                     raise JobCancelledError(lease.cancel_reason or "-") from None
@@ -643,6 +651,8 @@ class JobProcessor:
         async with lease.lock:
             if lease.fenced:
                 return False
+            if state.status != JobStatus.COMPLETED:
+                state = lease.with_partial(state)
             try:
                 lease.revision = await self._store.update(lease.job_id, state, lease.revision)
             except ClaimConflictError:
@@ -706,7 +716,7 @@ class JobProcessor:
                             cancel_requested=lease.state.cancel_requested)
             async with lease.lock:
                 try:
-                    lease.revision = await self._store.update(lease.job_id, done, lease.revision)
+                    lease.revision = await self._store.update(lease.job_id, lease.with_partial(done), lease.revision)
                 except Exception as exc:  # lease kedaluwarsa sendiri; pembatal berikutnya menyelesaikannya
                     log.warning("gagal menulis status cancelled", extra={"error": repr(exc)})
                 lease.fenced = True  # heartbeat tidak boleh menulis PROCESSING lagi

@@ -18,6 +18,10 @@ class InvalidJobError(WorkerError):
 class PermanentJobError(WorkerError):
     """llama.cpp menolak request (HTTP 4xx non-429). Tidak di-retry → DLQ."""
 
+    def __init__(self, message: str = "", *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class LengthExhaustedError(PermanentJobError):
     """`max_tokens` habis sebelum model menulis jawaban (isi kosong + finish_reason=length).
@@ -34,6 +38,10 @@ class TransientLLMError(WorkerError):
         self.retry_after = retry_after
         # True = llama.cpp tidak bisa dihubungi / sedang memuat model (bukan kesalahan job).
         self.unavailable = unavailable
+
+
+class EmptyReplyError(TransientLLMError):
+    """Model menjawab kosong tanpa alasan `length`."""
 
 
 class JobTimeoutError(WorkerError):

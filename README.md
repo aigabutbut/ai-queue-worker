@@ -391,6 +391,14 @@ sementara (diulang). Alasan untuk 9router 0.5.128: klien non-stream membuat comb
 "kosong" sehingga semua tingkat dipanggil (dan ditagih) dan badan JSON diberi ekor `data: [DONE]`. Catatan:
 `usage.cost` hanya ada bila backend mengirim chunk usage di akhir stream. Task embedding tidak terpengaruh.
 
+**Melanjutkan pekerjaan yang terputus.** Dengan `LLM_STREAM=true`, jawaban yang sudah tertulis disimpan di status job
+(`partial`, maks. 40.000 karakter, juga tiap heartbeat) saat percobaan gagal, timeout, dibatalkan, atau worker mati.
+Percobaan berikutnya, termasuk hand-off ke cloud, meneruskannya. Job lain bisa meneruskan lewat `resume_text` (schema 3),
+diisi dari `partial` di `GET /v1/jobs/{id}`; hasil akhirnya memuat teks lama dan sambungannya. Model yang tidak bisa
+meneruskan (jawaban kosong, HTTP 400/413/422) diminta mengulang dari awal. Sambungan dimulai dari baris utuh terakhir; model yang
+tetap menulis ulang dari awal menggantikan teks lama. Tanpa stream, atau bila model terputus saat
+masih berpikir, tidak ada teks yang bisa diteruskan. Worker harus diperbarui sebelum gateway menerima `resume_text`.
+
 **Rollback ke v2.0.0** (urutan terbalik, produsen dulu): kembalikan klien ke tanpa `kind`, kosongkan `ROUTES_JSON`
 gateway, hentikan worker rute, lalu pindahkan job yang masih tertahan di `jobs.ai.kind.*` dengan
 [scripts/drain_v2_to_v1.py](scripts/drain_v2_to_v1.py) (dry-run default, `--apply` untuk memindahkan). Skrip

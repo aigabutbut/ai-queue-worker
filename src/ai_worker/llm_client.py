@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ import httpx
 
 from . import metrics
 from .config import Settings
-from .errors import LengthExhaustedError, PermanentJobError, TransientLLMError, WorkerError
+from .errors import EmptyReplyError, LengthExhaustedError, PermanentJobError, TransientLLMError, WorkerError
 from .log import log_context
 from .models import JobRequest
 from .retry import retry_async
@@ -21,6 +22,45 @@ from .retry import retry_async
 log = logging.getLogger(__name__)
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+@dataclass(slots=True)
+class Progress:
+    """Jawaban yang sudah tertulis; diisi selama stream sehingga tetap ada saat permintaan gagal atau dibatalkan."""
+
+    kept: str = ""  # dari permintaan sebelumnya
+    new: str = ""  # dari permintaan yang sedang berjalan
+    fresh: bool = False  # permintaan berjalan menulis dari awal: `new` berdiri sendiri
+
+    @property
+    def text(self) -> str:
+        if self.fresh or _same_start(self.kept, self.new):
+            return max(self.kept, self.new, key=len)  # tulisan ulang yang belum sejauh yang lama belum berguna
+        return _join(self.kept, self.new) if self.new.strip() else self.kept
+
+    def finish(self, content: str) -> None:
+        """Permintaan selesai: gabungkan `content`, atau pakai apa adanya bila model menulis ulang dari awal."""
+        restarted = self.fresh or (len(content.strip()) >= 12 and _same_start(self.kept, content))
+        self.kept = content if restarted else _join(self.kept, content)
+        self.new, self.fresh = "", False
+
+
+def _same_start(old: str, new: str) -> bool:
+    old, new = old.strip()[:40], new.strip()[:40]
+    return len(old) >= 12 and bool(new) and old.startswith(new)
+
+
+def _join(old: str, new: str) -> str:
+    old = _whole_lines(old)
+    if old.count("```") % 2:  # blok kode masih terbuka: buang ```json yang dibuka model sekali lagi
+        new = re.sub(r"^\s*```\w+\n", "", new)
+    return old + new
+
+
+def _whole_lines(text: str) -> str:
+    """Buang baris terakhir yang belum selesai: disambung di tengahnya, model sering melewatkan sisa barisnya."""
+    cut = text.rfind("\n") + 1
+    return text[:cut] if cut and len(text) - cut <= 400 else text
 
 
 @dataclass(slots=True)
@@ -45,8 +85,10 @@ class EmbeddingResponse:
         return len(self.vectors[0]) if self.vectors else 0
 
 
-CONTINUE_PROMPT = ("Jawabanmu terpotong. Lanjutkan PERSIS dari karakter terakhir, tanpa mengulang, tanpa pembuka atau "
-                   "komentar; kalau berhenti di tengah kata/JSON, teruskan dari situ.")
+# Potongan terakhir disertakan: tanpa itu Qwen4 menulis ulang dari awal.
+CONTINUE_PROMPT = ("Jawabanmu terputus. Teks terakhir yang sudah diterima:\n<<<{tail}>>>\nTulis HANYA teks yang datang "
+                   "sesudahnya, mulai dari karakter berikutnya, sampai selesai. Jangan mengulang bagian yang "
+                   "sudah ada, jangan membuka blok kode baru, tanpa pembuka atau komentar.")
 
 
 def _sum_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -132,18 +174,18 @@ class LlamaClient:
                 unavailable=resp.status_code == 503 and self._s.llm_503_is_loading,
             )
         if resp.status_code >= 400:
-            raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}")
+            raise PermanentJobError(f"llama.cpp HTTP {resp.status_code}: {resp.text[:500]}", status=resp.status_code)
 
-    async def _post_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post_stream(self, payload: dict[str, Any], progress: Progress) -> dict[str, Any]:
         """POST stream (SSE) lalu gabungkan chunk menjadi body bentuk non-stream (`choices[0].message`)."""
         async with self._transport_errors(), self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
             if resp.status_code >= 400:
                 await resp.aread()
                 self._raise_for_status(resp)
-            return await self._collect_sse(resp)
+            return await self._collect_sse(resp, progress)
 
     @staticmethod
-    async def _collect_sse(resp: httpx.Response) -> dict[str, Any]:
+    async def _collect_sse(resp: httpx.Response, progress: Progress) -> dict[str, Any]:
         parts: list[str] = []
         body: dict[str, Any] = {}
         finish_reason = None
@@ -175,6 +217,7 @@ class LlamaClient:
                 piece = (choice.get("delta") or {}).get("content")
                 if isinstance(piece, str):
                     parts.append(piece)
+                    progress.new += piece
                 if choice.get("finish_reason") is not None:
                     finish_reason = choice["finish_reason"]
         if not done and finish_reason is None:
@@ -184,9 +227,9 @@ class LlamaClient:
         body["object"] = "chat.completion"
         return body
 
-    async def _call_once(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _call_once(self, payload: dict[str, Any], progress: Progress) -> dict[str, Any]:
         if payload.get("stream"):
-            body = await self._post_stream(payload)
+            body = await self._post_stream(payload, progress)
         else:
             resp = await self._post("/v1/chat/completions", payload)
             try:
@@ -213,7 +256,7 @@ class LlamaClient:
                     f"(completion_tokens={(body.get('usage') or {}).get('completion_tokens')}, kemungkinan "
                     "terpakai untuk reasoning); naikkan params.max_tokens"
                 )
-            raise TransientLLMError(f"model mengembalikan jawaban kosong (finish_reason={choice.get('finish_reason')})")
+            raise EmptyReplyError(f"model mengembalikan jawaban kosong (finish_reason={choice.get('finish_reason')})")
         return body
 
     async def _with_retry(self, call: Any) -> tuple[Any, int]:
@@ -240,30 +283,56 @@ class LlamaClient:
         )
         return body, last_attempt
 
-    async def chat(self, job: JobRequest) -> LLMResponse:
+    async def _extend(self, payload: dict[str, Any], progress: Progress, *, resume: bool = False) -> dict[str, Any]:
+        """Satu permintaan yang meneruskan `progress.text` (kosong = dari awal) dan menambahkan hasilnya ke sana.
+
+        `resume`: teksnya dari percobaan yang gagal, jadi boleh diulang dari awal bila tidak bisa diteruskan.
+        """
+        progress.kept, progress.new = progress.text, ""
+        progress.fresh = not progress.kept or (resume and len(progress.kept) < 40)
+        while True:
+            messages = payload["messages"]
+            if not progress.fresh:
+                messages = messages + self._continue_messages(_whole_lines(progress.kept))
+            try:
+                body = await self._call_once({**payload, "messages": messages}, progress)
+            except WorkerError as exc:
+                stuck = isinstance(exc, EmptyReplyError) or getattr(exc, "status", None) in (400, 413, 422)
+                if not (resume and stuck) or progress.fresh:
+                    raise
+                # Konteks penuh, format ditolak, atau teksnya ternyata sudah selesai. `kept` tetap ada bila ini gagal.
+                log.warning("jawaban lama tidak bisa diteruskan, ulang dari awal", extra={"chars": len(progress.kept)})
+                metrics.LLM_CONTINUATIONS.labels("restarted").inc()
+                progress.new, progress.fresh = "", True
+                continue
+            progress.finish(body["choices"][0]["message"]["content"])
+            return body
+
+    async def chat(self, job: JobRequest, progress: Progress | None = None) -> LLMResponse:
+        """`progress` berisi jawaban setengah jadi yang harus diteruskan, dan tetap terisi bila panggilan ini gagal."""
+        progress = progress if progress is not None else Progress()
         payload = self.build_payload(job)
-        body, last_attempt = await self._with_retry(lambda: self._call_once(payload))
-        choice = body["choices"][0]
-        content, finish, usage = choice["message"]["content"], choice.get("finish_reason"), body.get("usage")
+        if progress.text:
+            log.info("meneruskan jawaban percobaan sebelumnya", extra={"chars": len(progress.text)})
+            metrics.LLM_CONTINUATIONS.labels("resumed").inc()
+        body, last_attempt = await self._with_retry(lambda: self._extend(payload, progress, resume=True))
+        finish, usage = body["choices"][0].get("finish_reason"), body.get("usage")
         rounds = 0
         while finish == "length" and rounds < self._s.llm_continue_max:
             rounds += 1
-            cont = {**payload, "messages": payload["messages"] + self._continue_messages(content)}
             try:
-                more, _ = await self._with_retry(lambda p=cont: self._call_once(p))
+                more, _ = await self._with_retry(lambda: self._extend(payload, progress))
             except WorkerError as exc:  # konteks penuh / kosong / backend gagal: kembalikan yang sudah ada
                 metrics.LLM_CONTINUATIONS.labels("failed").inc()
                 log.warning("lanjutan jawaban terpotong gagal", extra={"round": rounds, "error": str(exc)})
                 break
             metrics.LLM_CONTINUATIONS.labels("ok").inc()
-            c = more["choices"][0]
-            content += c["message"]["content"]
-            finish = c.get("finish_reason")
+            finish = more["choices"][0].get("finish_reason")
             usage = _sum_usage(usage, more.get("usage"))
         if rounds:
             log.info("jawaban terpotong dilanjutkan", extra={"rounds": rounds, "finish_reason": finish})
         return LLMResponse(
-            content=content,
+            content=progress.text,
             model=body.get("model"),
             finish_reason=finish,
             usage=usage,
@@ -274,7 +343,7 @@ class LlamaClient:
     def _continue_messages(self, partial: str) -> list[dict[str, str]]:
         msgs = [{"role": "assistant", "content": partial}]
         if self._s.llm_continue_mode == "user":
-            msgs.append({"role": "user", "content": CONTINUE_PROMPT})
+            msgs.append({"role": "user", "content": CONTINUE_PROMPT.format(tail=partial[-80:])})
         return msgs
 
     async def _embed_once(self, payload: dict[str, Any]) -> dict[str, Any]:
