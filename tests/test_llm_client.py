@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from ai_worker.errors import PermanentJobError, TransientLLMError
+from ai_worker.errors import InvalidJobError, PermanentJobError, TransientLLMError
 from ai_worker.llm_client import LlamaClient
 from ai_worker.models import parse_job
 from conftest import make_settings
@@ -37,6 +37,16 @@ async def test_success_and_payload():
     assert seen[0].url.path == "/v1/chat/completions"
     assert body["temperature"] == 0.2 and body["max_tokens"] == 1024 and body["stream"] is False
     assert body["messages"] == [{"role": "user", "content": "hai"}]
+
+
+async def test_reasoning_effort_is_forwarded_only_when_set():
+    llm, seen = client_with(lambda r, n: httpx.Response(200, json=OK_BODY))
+    await llm.chat(a_job(reasoning_effort="high"))
+    await llm.chat(a_job())
+    assert json.loads(seen[0].content)["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in json.loads(seen[1].content)
+    with pytest.raises(InvalidJobError):
+        a_job(reasoning_effort="gila")
 
 
 async def test_503_then_success():
