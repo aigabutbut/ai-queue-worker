@@ -82,6 +82,7 @@ def job_view(job_id: str, state: JobState | None, loaded: JobResult | None = Non
         "status": str(state.status),
         "attempts": state.attempts,
         "error": state.error,
+        "partial": state.partial,
         "result": result.model_dump(mode="json") if result else None,
         "result_stored": state.result_stored if state.status == JobStatus.COMPLETED else None,
         "updated_at": state.updated_at.isoformat(),

@@ -26,7 +26,8 @@ SCHEMA_VERSION = 1  # versi hasil / DLQ; JobRequest menerima 1, 2, dan 3
 V2_FIELDS = ("kind", "task", "input")
 # Field schema_version 3 (kebijakan data 13.1b + eskalasi 13.3). Juga default None, jadi job tanpa field ini tidak
 # berubah.
-V3_FIELDS = ("data_class", "source_client", "routing", "escalated_from", "escalate_reason", "local_attempts")
+V3_FIELDS = ("data_class", "source_client", "routing", "escalated_from", "escalate_reason", "local_attempts",
+             "resume_text")
 # Field eskalasi yang hanya ditulis worker saat hand-off lokal → cloud (13.4/13.6); klien gateway tidak boleh mengisi.
 WORKER_ONLY_FIELDS = ("escalated_from", "escalate_reason", "local_attempts")
 EscalateReason = Literal["local_timeout", "local_length", "local_down"]
@@ -106,6 +107,8 @@ class JobRequest(BaseModel):
     escalated_from: str | None = Field(default=None, pattern=KIND_PATTERN)  # rute lokal asal (ditulis worker)
     escalate_reason: EscalateReason | None = None
     local_attempts: int | None = Field(default=None, ge=0)
+    # Jawaban setengah jadi dari job lain (mis. model sebelumnya gagal): diteruskan, dan ikut di `output`.
+    resume_text: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _one_input(self, info: ValidationInfo) -> JobRequest:
@@ -121,8 +124,9 @@ class JobRequest(BaseModel):
         if self.is_embedding:
             if self.input is None:
                 raise ValueError("task 'embedding' butuh 'input' (daftar teks)")
-            if self.messages is not None or self.prompt is not None or self.system_prompt is not None:
-                raise ValueError("task 'embedding' tidak memakai 'messages', 'prompt', atau 'system_prompt'")
+            if any(v is not None for v in (self.messages, self.prompt, self.system_prompt, self.resume_text)):
+                raise ValueError("task 'embedding' tidak memakai 'messages', 'prompt', 'system_prompt', atau "
+                                 "'resume_text'")
             ctx = info.context or {}
             max_inputs, max_chars = ctx.get("embed_max_inputs"), ctx.get("embed_max_input_chars")
             if max_inputs is not None and len(self.input) > max_inputs:
@@ -250,6 +254,8 @@ class JobState(BaseModel):
     local_attempts: int | None = None
     # V4 8b: diisi pembatal saat job PROCESSING; worker pemilik menghentikan job di renew/sinyal berikutnya.
     cancel_requested: CancelRequest | None = None
+    # Jawaban yang sudah tertulis sebelum percobaan terakhir berhenti; percobaan berikutnya meneruskannya.
+    partial: str | None = None
 
     @field_validator("status", mode="before")
     @classmethod

@@ -159,8 +159,9 @@ class FakeLLM:
             return None
         return self.processing.pop(0) if self.processing else 0
 
-    async def chat(self, job) -> LLMResponse:
+    async def chat(self, job, progress=None) -> LLMResponse:
         self.calls += 1
+        self.progress = progress
         b = self.behaviours.pop(0) if self.behaviours else ok_response()
         if isinstance(b, BaseException):
             raise b

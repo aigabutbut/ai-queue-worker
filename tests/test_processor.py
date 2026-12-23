@@ -375,3 +375,40 @@ async def test_dlq_state_write_failure_still_terms(make_harness, settings):
     msg = FakeMsg(json.dumps({"job_id": "job-1", "prompt": 123}).encode())
     await h.processor.handle(msg)
     assert msg.actions == [("term", None)]
+
+
+def _writes(h, text):
+    async def run():
+        h.llm.progress.new += text
+        await asyncio.sleep(1)
+    return run
+
+
+async def test_partial_answer_is_kept_across_attempts_and_in_failed_state(make_harness, tmp_path):
+    h = make_harness(settings_obj=_slow_settings(tmp_path))
+    h.llm.behaviours = [_writes(h, "satu "), _writes(h, "dua ")]
+    await h.processor.handle(FakeMsg(job()))
+    assert (await state_of(h)).partial == "satu "
+    await h.processor.handle(FakeMsg(job(), num_delivered=2))
+    st = await state_of(h)
+    assert st.status == JobStatus.FAILED and st.partial == "satu dua "
+
+
+async def test_resume_text_seeds_progress_and_is_kept_when_job_fails(make_harness):
+    h = make_harness(PermanentJobError("403"))
+    await h.processor.handle(FakeMsg(job(schema_version=3, resume_text="dari model lama ")))
+    assert (await state_of(h)).partial == "dari model lama "
+
+
+async def test_heartbeat_saves_partial_so_a_dead_worker_loses_nothing(make_harness, tmp_path):
+    h = make_harness(settings_obj=make_settings(output_dir=str(tmp_path)))
+    seen = []
+
+    async def run():
+        h.llm.progress.new += "x" * 50_000
+        await h.processor._renew(h.processor._running["job-1"])
+        seen.append((await state_of(h)).partial)
+        return ok_response("selesai")
+    h.llm.behaviours = [run]
+    await h.processor.handle(FakeMsg(job()))
+    assert len(seen[0]) == 40_000 and (await state_of(h)).partial is None
