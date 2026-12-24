@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from ai_worker.errors import InvalidJobError, StartupError
@@ -113,12 +114,6 @@ def test_timeout_escalation_needs_cancel_verified():
     Worker(worker_settings(routes_json=json.dumps(routes), llm_cancel_verified=True)).check_route()
 
 
-def test_on_down_s_is_accepted_but_inactive(caplog):
-    routes = {**TABLE, "general": {**GENERAL, "escalate": {**ESC, "on_down_s": 120}}}
-    Worker(worker_settings(routes_json=json.dumps(routes))).check_route()
-    assert "belum aktif" in caplog.text
-
-
 def test_other_workers_ignore_escalation_rules():
     # Gateway / worker rute lain tidak terikat after_s < JOB_TIMEOUT milik rute general.
     Worker(make_settings(routes_json=json.dumps(TABLE), worker_route="analysis", nats_subject="jobs.ai.kind.analysis",
@@ -227,3 +222,53 @@ async def test_escalated_job_result_carries_escalation_fields(make_harness, sett
     out = h.js.on(settings.nats_completed_subject)[0]
     assert out["escalated_from"] == "general" and out["escalate_reason"] == "local_length"
     assert out["local_attempts"] == 1
+
+
+# --------------------------------------------------------- backend lokal mati (13.6)
+async def _submit(health, **extra):
+    """(subject, job terkirim) untuk satu job `general`; health: status /health backend lokal, None = mati."""
+    async def _health(_):
+        return web.Response(status=health or 200)
+
+    app = web.Application()
+    app.router.add_get("/health", _health)
+    backend = TestServer(app)
+    await backend.start_server()
+    url = str(backend.make_url("")).rstrip("/")
+    if health is None:
+        await backend.close()
+    routes = {**TABLE, "general": {**GENERAL, "escalate": {**ESC, "on_down_s": 0.01}}}
+    s = make_settings(routes_json=json.dumps(routes), default_kind="general", gateway_api_key="secret",
+                      backend_id=GENERAL["backend_id"], llm_base_url=url)
+    js, store = FakeJS(), JobStateStore(FakeKV())
+    client = TestClient(TestServer(Gateway(s, store, js).app()))
+    await client.start_server()
+    try:
+        body = {"job_id": "j1", "prompt": "x", "model": "lokal", "data_class": "normal",
+                "routing": {"escalate_on_fail": True}, **extra}
+        assert (await client.post("/v1/jobs", json=body, headers=AUTH)).status == 202
+        assert (await client.post("/v1/jobs", json=body, headers=AUTH)).status == 202  # kirim ulang: tujuan sama
+        assert js.published[0] == js.published[1]
+        return js.published[0][0], json.loads(js.published[0][1]), js.published[0][2]
+    finally:
+        await client.close()
+        if health is not None:
+            await backend.close()
+
+
+@pytest.mark.parametrize("health", [None, 503])
+async def test_gateway_sends_job_to_cloud_when_backend_down(health):
+    subject, sent, headers = await _submit(health)
+    assert subject == CLOUD["subject"] and sent["kind"] == "cloud-analysis" and "model" not in sent
+    assert sent["escalated_from"] == "general" and sent["escalate_reason"] == "local_down"
+    assert headers == {"Nats-Msg-Id": "handoff-j1"}
+
+
+@pytest.mark.parametrize(("health", "extra"), [
+    (200, {}),  # backend sehat
+    (None, {"routing": None}),  # pengirim tidak mengizinkan dioper
+    (None, {"routing": None, "data_class": "sensitive"}),
+])
+async def test_gateway_keeps_job_local(health, extra):
+    subject, sent, _ = await _submit(health, **extra)
+    assert subject == GENERAL["subject"] and "escalated_from" not in sent

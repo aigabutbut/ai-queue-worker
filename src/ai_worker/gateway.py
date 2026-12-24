@@ -16,6 +16,9 @@ GATEWAY_CLIENTS_JSON, dan job-nya wajib `data_class: "normal"` (selain itu 403).
 
 Status dibaca dari JetStream KV `AI_JOB_STATE` (sumber kebenaran yang sama dengan worker).
 `wait` > 0 menunggu sampai job `completed`/`failed` atau waktu habis (200 jika selesai, 202 jika belum).
+Backend lokal mati (13.6): rute dengan `escalate.on_down_s` mengirim job baru yang boleh dioper (`escalate_on_fail`,
+`data_class: normal`) langsung ke rute cloud. Job sensitif dan yang sudah di antrean tetap menunggu backend lokal.
+
 POST dengan job_id yang sudah selesai langsung mengembalikan hasil tersimpan tanpa inference ulang.
 Autentikasi: header `Authorization: Bearer <key>` atau `X-API-Key`. Key = GATEWAY_API_KEY (klien `default`, kind
 lokal saja) atau key salah satu klien di GATEWAY_CLIENTS_JSON. Tanpa key sama sekali: tanpa autentikasi, kind lokal.
@@ -35,6 +38,7 @@ import time
 import uuid
 from typing import Any
 
+import httpx
 import nats.errors
 from aiohttp import web
 from pydantic import ValidationError
@@ -206,6 +210,26 @@ class Gateway:
             "escalate_reason": state.escalate_reason, "local_attempts": state.local_attempts,
             "routing": Routing(escalate_on_fail=False), "model": None})  # model lokal tidak berlaku di cloud
 
+    async def _down_state(self, job: JobRequest, kind: str | None, route: Route | None) -> JobState | None:
+        """State hand-off ke cloud bila backend rute ini tidak sehat selama `escalate.on_down_s`; None = jalur biasa."""
+        esc = route.escalate if route is not None else None
+        if (esc is None or esc.on_down_s is None or job.routing is None or not job.routing.escalate_on_fail
+                or route.backend_id != self.s.backend_id):  # LLM_BASE_URL hanya mewakili BACKEND_ID gateway ini
+            return None
+        limit = time.monotonic() + esc.on_down_s
+        async with httpx.AsyncClient(timeout=3) as http:
+            while True:
+                with contextlib.suppress(httpx.HTTPError):
+                    if (await http.get(self.s.llm_base_url + self.s.llm_health_path)).status_code == 200:
+                        return None
+                if time.monotonic() >= limit:
+                    break
+                await asyncio.sleep(1)
+        log.warning("backend lokal mati, job dikirim ke rute cloud",
+                    extra={"job_id": job.job_id, "from_kind": kind, "to_kind": esc.to_kind})
+        return JobState(status=JobStatus.QUEUED, worker_id="gateway", local_attempts=0, escalated_from=kind,
+                        escalated_to=esc.to_kind, escalate_reason="local_down")
+
     async def submit(self, request: web.Request) -> web.Response:
         wait = self._wait_param(request)
         raw = await request.read()
@@ -247,16 +271,18 @@ class Gateway:
         try:
             state, _ = await self.store.get(job.job_id)
             if state is None:
+                queued = (await self._down_state(job, kind, route)
+                          or JobState(status=JobStatus.QUEUED, worker_id="gateway"))
                 try:
-                    await self.store.claim(job.job_id, JobState(status=JobStatus.QUEUED, worker_id="gateway"), None)
-                    state = JobState(status=JobStatus.QUEUED, worker_id="gateway")
+                    await self.store.claim(job.job_id, queued, None)
+                    state = queued
                 except ClaimConflictError:
                     state, _ = await self.store.get(job.job_id)
             if state is None or state.status == JobStatus.QUEUED:
                 msg_id = f"job-{job.job_id}"
                 handed = self._handed_off(job, state)
                 if handed is not None:
-                    # Job sudah dioper worker lokal ke rute cloud (13.4): kirim ulang ke rute cloud, bukan rute asal,
+                    # Job sudah dioper ke rute cloud (13.4 worker, 13.6 gateway): kirim ke rute cloud, bukan rute asal,
                     # agar lokal & cloud tidak berlomba setelah jendela dedup lewat.
                     subject, job = handed
                     msg_id = f"handoff-{job.job_id}"

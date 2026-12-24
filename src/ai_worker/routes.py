@@ -50,7 +50,7 @@ class Escalation(BaseModel):
     to_kind: str = Field(pattern=KIND_PATTERN)
     after_s: float = Field(gt=0)  # batas waktu inference lokal sebelum dieskalasi (alasan `timeout`)
     on: tuple[Literal["timeout", "length"], ...] = Field(min_length=1)
-    on_down_s: float | None = Field(default=None, gt=0)  # 13.6: backend lokal mati selama N dtk; belum aktif
+    on_down_s: float | None = Field(default=None, gt=0)  # 13.6: backend mati selama N dtk, dicek gateway
 
     @field_validator("on")
     @classmethod

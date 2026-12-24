@@ -535,9 +535,6 @@ class Worker:
                 raise StartupError(f"WORKER_ROUTE {route_name!r}: escalate.on berisi 'timeout' butuh "
                                    "LLM_CANCEL_VERIFIED=true (backend terbukti berhenti generate saat klien memutus), "
                                    "agar GPU lokal tidak terus bekerja sementara cloud mengerjakan job yang sama")
-            if esc.on_down_s is not None:
-                log.warning("escalate.on_down_s belum aktif (Langkah 13.6), diabaikan",
-                            extra={"route": route_name, "on_down_s": esc.on_down_s})
 
     async def _fetch_failed(self, exc: Exception, what: str) -> None:
         self._fetch_errors += 1
