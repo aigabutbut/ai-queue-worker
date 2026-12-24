@@ -317,7 +317,9 @@ mati). Sampai itu, field ini hanya divalidasi dan ditampilkan di `GET /v1/routes
 
 - **Rute** (gagal start bila salah): `escalate` hanya di rute lokal ber-`data_class: normal`; `to_kind` wajib rute
   cloud dengan `task` sama dan tanpa `escalate` sendiri (tanpa rantai); `on` ⊆ `timeout`, `length` (tanpa ganda);
-  `after_s` > 0; `on_down_s` diterima tapi belum aktif (13.6, log peringatan). `cloud_quota.per_day` ≥ 1 hanya di
+  `after_s` > 0; `on_down_s` (13.6): backend lokal tidak sehat selama N
+  detik saat job masuk → gateway mengirim job itu langsung ke `to_kind` (syarat sama: `escalate_on_fail` dan
+  `data_class: normal`; job yang sudah di antrean tetap menunggu). `cloud_quota.per_day` ≥ 1 hanya di
   rute cloud.
 - **Kuota cloud (13.5):** worker rute ber-`cloud_quota` memesan 1 unit di KV `AI_CLOUD_QUOTA` (key
   `<kind>.<YYYYMMDD>`, hari menurut `QUOTA_TZ`) **setelah** klaim job dan gate backend, tepat sebelum memanggil
